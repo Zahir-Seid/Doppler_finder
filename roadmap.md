@@ -414,7 +414,7 @@ never on `search` or `pipeline`.
   Tests: `m3_exit_a_simulated_pass_is_detected_fitted_and_scored` and
   `m3_exit_noise_alone_is_not_detected`.
 - **EVT-06** `[x]` Automatic flyover detector on decoded audio (FR-DM-01).
-  Commit recorded in the following docs commit. `events::fdop_detect` ports
+  Commit `048ae0f`. `events::fdop_detect` ports
   the matched-filter bank from `fdop-core/src/detect.rs` with local `Spec`,
   STFT and physics helpers, rayon removed and recovery scans omitted; the
   library is documented as a port and adds no dependency. `analyze` now runs
@@ -726,12 +726,12 @@ needed by G1/G2.
   off the compute path: the caller invokes them on the retained
   `AnalyzeOutcome`. Tests: `crates/pipeline/tests/pip_05.rs`.
 - **CLI-01** `[x]` `sim` command (FR-SIM-01, FR-SIM-03, FR-SIM-04).
-  Commit recorded in the following docs commit. Loads a scenario JSON and seed;
+  Commit `048ae0f`. Loads a scenario JSON and seed;
   writes WAV, truth JSON, degraded feed and CRLB report. Noise, absorption and
   every feed error source are flags. Tests: `cli_sim_produces_all_artifacts`,
   `cli_sim_rejects_a_missing_scenario` in `crates/cli/tests/cli_smoke.rs`.
 - **CLI-02** `[x]` `analyze` command (FR-IN-02, FR-IN-03, FR-OUT-04).
-  Commit recorded in the following docs commit. Takes a media path, a degraded
+  Commit `048ae0f`. Takes a media path, a degraded
   feed anchored by `--start-unix` (or a local track store), a coarse bbox, an
   optional DEM/geoid and a disclosure mode; runs the pipeline and writes
   `result.json`, `manifest.json` and off-compute-path figures. Tests:
@@ -739,18 +739,18 @@ needed by G1/G2.
   `fr_in_03_known_start_is_recorded_in_the_manifest`,
   `fr_out_04_result_and_manifest_are_exported`.
 - **CLI-03** `[x]` `ingest` command (FR-DA-01, FR-DA-04).
-  Commit recorded in the following docs commit. Fills the local Parquet store
+  Commit `048ae0f`. Fills the local Parquet store
   from a local `.tar` or directory of `trace_full_*` members by source, date
   and tile, and writes `ingest-runs.json` with measured sampling statistics.
   Test: `fr_da_01_ingest_fills_the_local_track_store`.
 - **CLI-04** `[~]` `eval` command (G1, G2, G3).
-  Commit recorded in the following docs commit. Single-run evaluation reads a
+  Commit `048ae0f`. Single-run evaluation reads a
   truth/result pair and reports verdict correctness, observer error and
   whether truth lies in the reported 95% ellipse as JSON plus a stderr
   summary. The scenario-suite driver that computes the G1/G2 aggregate tables
   remains M7 work. Test: `cli_eval_reports_single_run_evidence`.
 - **CLI-05** `[x]` Progress, cancellation and offline mode (NFR-02, NFR-04).
-  Commit recorded in the following docs commit. Ctrl-C cancels through the
+  Commit `048ae0f`. Ctrl-C cancels through the
   shared `Cancel` flag; stage progress and summaries go to stderr;
   `--offline` adds no network calls. Tests: `cli_05_progress_is_reported_on_stderr`,
   `nfr_04_offline_analyze_matches_an_online_run`.
