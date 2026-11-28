@@ -114,6 +114,8 @@ fn spec<'a>(
                 ..events::fdop_detect::DetectParams::default()
             },
             fit: DirectConfig::default(),
+            measure: events::fdop_measure::MeasureParams::default(),
+            track_fit: events::fit::FitConfig::default(),
             quality: QualityConfig::default(),
         },
         localize: LocalizeSpec {

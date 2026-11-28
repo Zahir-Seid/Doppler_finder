@@ -1281,12 +1281,22 @@ pub fn refine(spec: &LinSpec, det: &Detection, c: f64) -> Detection {
 // ---------------------------------------------------------------------------
 
 /// Median of a mutable slice via `select_nth_unstable` (reference `median_f32`).
-fn median_f32(v: &mut [f32]) -> f32 {
+pub(crate) fn median_f32(v: &mut [f32]) -> f32 {
     if v.is_empty() {
         return 0.0;
     }
     let k = v.len() / 2;
     let (_, m, _) = v.select_nth_unstable_by(k, f32::total_cmp);
+    *m
+}
+
+/// Median of an `f64` slice (reference `median_f64`).
+pub(crate) fn median_f64(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let k = v.len() / 2;
+    let (_, m, _) = v.select_nth_unstable_by(k, f64::total_cmp);
     *m
 }
 
@@ -1297,8 +1307,31 @@ fn hann(n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// How a [`LinSpec`] was produced; the tracing stage reads the window and hop
+/// from it (ported from the reference `SpecMeta`).
+#[derive(Clone, Debug)]
+pub struct SpecMeta {
+    /// Analysis sample rate, hertz.
+    pub sr: u32,
+    /// STFT window length, seconds.
+    pub win_s: f64,
+    /// STFT hop, seconds.
+    pub hop_s: f64,
+    /// FFT size.
+    pub nfft: usize,
+    /// Frequency resolution, hertz.
+    pub df: f64,
+    /// Requested band edges, hertz.
+    pub fmin: f64,
+    /// See [`SpecMeta::fmin`].
+    pub fmax: f64,
+    /// Row-normalisation description.
+    pub norm: String,
+}
+
 /// Linear spectrogram in dB, row-major `[f][t]` — the subset of the reference
-/// `Spec` that detection and refinement use.
+/// `Spec` that detection, refinement and ridge tracing use.
+#[derive(Clone)]
 pub struct LinSpec {
     /// Frame centre times, seconds.
     pub t: Vec<f64>,
@@ -1306,6 +1339,8 @@ pub struct LinSpec {
     pub f: Vec<f64>,
     /// dB values, row-major by frequency bin.
     pub db: Vec<f32>,
+    /// Spectrogram provenance.
+    pub meta: SpecMeta,
 }
 
 impl LinSpec {
@@ -1318,7 +1353,7 @@ impl LinSpec {
         self.f.len()
     }
     #[inline]
-    fn at(&self, fi: usize, ti: usize) -> f32 {
+    pub(crate) fn at(&self, fi: usize, ti: usize) -> f32 {
         self.db[fi * self.t.len() + ti]
     }
     /// Frame spacing, seconds.
@@ -1326,7 +1361,7 @@ impl LinSpec {
         if self.t.len() > 1 {
             self.t[1] - self.t[0]
         } else {
-            0.0
+            self.meta.hop_s
         }
     }
     /// Bin spacing, hertz.
@@ -1334,12 +1369,12 @@ impl LinSpec {
         if self.f.len() > 1 {
             self.f[1] - self.f[0]
         } else {
-            0.0
+            self.meta.df
         }
     }
     /// Bilinear sample at (t, f); `None` outside the grid.
     #[inline]
-    fn bilinear(&self, tq: f64, fq: f64) -> Option<f32> {
+    pub(crate) fn bilinear(&self, tq: f64, fq: f64) -> Option<f32> {
         let (nt, nf) = (self.t.len(), self.f.len());
         if nt < 2 || nf < 2 {
             return None;
@@ -1360,24 +1395,151 @@ impl LinSpec {
         Some(a * (1.0 - wt) * (1.0 - wf) + b * wt * (1.0 - wf) + c * (1.0 - wt) * wf + d * wt * wf)
     }
     /// Subtract each row's median over frames `[a, b)` (whole row when `None`).
-    fn normalize_rows(&mut self, frames: Option<(usize, usize)>) {
+    pub(crate) fn normalize_rows(&mut self, frames: Option<(usize, usize)>) {
+        let _ = self.normalize_rows_with_offsets(frames);
+    }
+
+    /// Row medians as in [`Self::normalize_rows`], also returning the removed
+    /// per-row offsets so callers can restore raw spectral shape locally.
+    pub(crate) fn normalize_rows_with_offsets(
+        &mut self,
+        frames: Option<(usize, usize)>,
+    ) -> Vec<f32> {
         let nt = self.t.len();
         let (a, b) = frames.unwrap_or((0, nt));
         let (a, b) = (a.min(nt), b.min(nt).max(a.min(nt) + 1).min(nt));
-        for row in self.db.chunks_mut(nt) {
-            let mut tmp: Vec<f32> = row[a..b].to_vec();
-            let m = median_f32(&mut tmp);
-            for v in row.iter_mut() {
-                *v -= m;
-            }
-        }
+        let offsets: Vec<f32> = self
+            .db
+            .chunks_mut(nt)
+            .map(|row| {
+                let mut tmp: Vec<f32> = row[a..b].to_vec();
+                let m = median_f32(&mut tmp);
+                for v in row.iter_mut() {
+                    *v -= m;
+                }
+                m
+            })
+            .collect();
+        self.meta.norm = format!(
+            "row-median over t=[{:.1},{:.1}]",
+            self.t[a],
+            self.t[b.saturating_sub(1)]
+        );
+        offsets
     }
+
+    /// Row medians computed only over frames with nonzero PCM when an exact
+    /// support mask is available (ported from the reference `Spec`).
+    pub(crate) fn normalize_rows_with_support(&mut self, support: Option<&[bool]>) -> Vec<f32> {
+        let Some(support) = support else {
+            return self.normalize_rows_with_offsets(None);
+        };
+        let offsets = self
+            .db
+            .chunks_mut(support.len())
+            .map(|row| {
+                let mut observed: Vec<_> = row
+                    .iter()
+                    .zip(support)
+                    .filter_map(|(&value, &present)| present.then_some(value))
+                    .collect();
+                let median = median_f32(&mut observed);
+                for value in row {
+                    *value -= median;
+                }
+                median
+            })
+            .collect();
+        self.meta.norm = format!(
+            "row-median over {} nonzero PCM frames of {}",
+            support.iter().filter(|&&present| present).count(),
+            support.len(),
+        );
+        offsets
+    }
+
+    /// Frame index nearest `t`.
+    pub(crate) fn frame_index(&self, t: f64) -> usize {
+        (((t - self.t[0]) / self.dt()).round().max(0.0) as usize)
+            .min(self.t.len().saturating_sub(1))
+    }
+    /// Prepare a fixed time for repeated frequency queries (ported from the
+    /// reference `Spec::time_sampler`).
+    pub(crate) fn time_sampler(&self, tq: f64) -> Option<TimeSampler<'_>> {
+        let (nt, nf) = (self.t.len(), self.f.len());
+        if nt < 2 || nf < 2 {
+            return None;
+        }
+        let ti = (tq - self.t[0]) / self.dt();
+        if !(ti >= 0.0 && ti <= (nt - 1) as f64) {
+            return None;
+        }
+        let ti = ti.min(nt as f64 - 1.000_001);
+        let t0 = ti as usize;
+        Some(TimeSampler {
+            spec: self,
+            t0,
+            wt: (ti - t0 as f64) as f32,
+            df: self.df(),
+        })
+    }
+}
+
+/// The time half of bilinear interpolation, reused while sampling many
+/// frequencies along one integration frame (ported from the reference).
+#[derive(Clone, Copy)]
+pub(crate) struct TimeSampler<'a> {
+    spec: &'a LinSpec,
+    t0: usize,
+    wt: f32,
+    df: f64,
+}
+
+impl TimeSampler<'_> {
+    #[inline]
+    pub(crate) fn sample(self, fq: f64) -> Option<f32> {
+        let (nt, nf) = (self.spec.t.len(), self.spec.f.len());
+        let fi = (fq - self.spec.f[0]) / self.df;
+        if !(fi >= 0.0 && fi <= (nf - 1) as f64) {
+            return None;
+        }
+        let fi = fi.min(nf as f64 - 1.000_001);
+        let f0 = fi as usize;
+        let (wt, wf) = (self.wt, (fi - f0 as f64) as f32);
+        let a = self.spec.db[f0 * nt + self.t0];
+        let b = self.spec.db[f0 * nt + self.t0 + 1];
+        let c = self.spec.db[(f0 + 1) * nt + self.t0];
+        let d = self.spec.db[(f0 + 1) * nt + self.t0 + 1];
+        Some(a * (1.0 - wt) * (1.0 - wf) + b * wt * (1.0 - wf) + c * (1.0 - wt) * wf + d * wt * wf)
+    }
+}
+
+/// Digitally empty STFT windows carry no background observation (ported from
+/// the reference `pcm_frame_support`).
+pub(crate) fn pcm_frame_support(
+    x: &[f32],
+    sr: u32,
+    win_s: f64,
+    hop_s: f64,
+    frames: usize,
+) -> Option<Vec<bool>> {
+    let win = (win_s * f64::from(sr)).round() as usize;
+    let hop = ((hop_s * f64::from(sr)).round() as usize).max(1);
+    let support: Vec<_> = (0..frames)
+        .map(|i| {
+            x[i * hop..i * hop + win]
+                .iter()
+                .any(|&sample| sample != 0.0)
+        })
+        .collect();
+    let present = support.iter().filter(|&&observed| observed).count();
+    (present > 0 && present < frames).then_some(support)
 }
 
 /// Hann STFT of `x` restricted to `[fmin, fmax]`, raw dB
 /// (`power / (sum w)^2`), sequential port of the reference `stft_band_db`.
 #[allow(clippy::too_many_arguments)]
-fn stft_band_db(
+pub(crate) fn stft_band_db(
     x: &[f32],
     sr: u32,
     win_s: f64,
@@ -1439,7 +1601,21 @@ fn stft_band_db(
         .map(|i| t_offset + (i * hop) as f64 / srf + nwin as f64 / (2.0 * srf))
         .collect();
     let f = (b0..=b1).map(|k| k as f64 * df).collect();
-    Ok(LinSpec { t, f, db })
+    Ok(LinSpec {
+        t,
+        f,
+        db,
+        meta: SpecMeta {
+            sr,
+            win_s,
+            hop_s,
+            nfft,
+            df,
+            fmin,
+            fmax,
+            norm: String::new(),
+        },
+    })
 }
 
 // -- physics (verbatim port of `fdop-core/src/physics.rs` helpers) -----------

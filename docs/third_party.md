@@ -129,6 +129,17 @@ licences.
   logic; it drops rayon, the `Trace`-based recovery scans and the
   `fdop-types`/`fdop-core` helper crates, replacing those helpers locally.
   No new dependency was added for the port.
+- **`crates/events/src/fdop_trace.rs`**, **`fdop_measure.rs`** and
+  **`fdop_physics.rs`** are ported from
+  `franken_doppler_finder/crates/fdop-core/src/{trace,measure,physics}.rs`,
+  © 2026 Jeffrey Emanuel, under the same **MIT License with OpenAI/Anthropic
+  Rider** (full text in `Local/franken_doppler_finder/LICENSE`). `trace.rs`
+  keeps the ridge peak-pick and bidirectional trace; `measure.rs` keeps only
+  the adaptive spectrogram and guided-trace half — the reference's per-trace
+  fit rounds are replaced downstream by our joint track-then-fit estimator;
+  `physics.rs` keeps the retarded-time constant-velocity model. The reference
+  `Spec` is our `LinSpec`; helpers only the reference's recovery stages used
+  are not ported. No new dependency was added.
 - The rider is part of the licence conditions: distributions of derivative
   works must carry it unmodified, and it denies rights to OpenAI, Anthropic
   and their affiliates. Cognition is not a Restricted Party. Because the
@@ -136,7 +147,7 @@ licences.
   own licence terms inside this AGPL project; the rest of the crate is
   unaffected.
 - `Local/franken_doppler_finder` otherwise remains a functional reference
-  only: git-ignored, no other source pasted beyond the two ported files named
+  only: git-ignored, no other source pasted beyond the ported files named
   above. Any further reuse requires a proposal, a licence check and an entry in
   this file before the code lands (PRD D-2, Norms section 1).
 - The architecture diagram in `docs/assets/architecture.png` is part of this

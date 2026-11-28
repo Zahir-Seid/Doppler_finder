@@ -203,6 +203,14 @@ pub fn run(args: &AnalyzeArgs) -> Result<()> {
                 sound_speed_m_per_s: sound_speed,
                 ..events::DirectConfig::default()
             },
+            measure: events::fdop_measure::MeasureParams {
+                c: sound_speed,
+                ..events::fdop_measure::MeasureParams::default()
+            },
+            track_fit: events::fit::FitConfig {
+                sound_speed_m_per_s: sound_speed,
+                ..events::fit::FitConfig::default()
+            },
             quality: events::QualityConfig {
                 sound_speed_m_per_s: sound_speed,
                 ..events::QualityConfig::default()

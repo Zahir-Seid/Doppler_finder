@@ -439,15 +439,47 @@ never on `search` or `pipeline`.
   deliberately absent: the provisional ellipse is overconfident on this
   fixture, which is the κ/coverage calibration gap under FR-SL-04/G2.
   Known recall limitation: `scenarios/two-pass-fast.json` (fast passes,
-  `d/v ≈ 6 s`) still returns `NoFlightMatch` — see EVT-07.
+  `d/v ≈ 6 s`) returned `NoFlightMatch` at the default 1 km grid — see
+  EVT-07, now partially landed.
 - **EVT-07** `[ ]` Ridge-tracing measurement stage (FR-DM-01, FR-DM-02).
-  The template bank alone cannot resolve the `(v, d)` degeneracy for short
-  passes: on `scenarios/two-pass-fast.json` both harmonics of the second pass
-  are detected but lock onto a wrong `(v, d)` cell, so the refined frequency
-  ratio (≈2.11) fails the harmonic-grouping test and the pass contributes no
-  family. Port the reference `trace.rs`/`measure.rs` approach — follow the
-  actual spectral ridge, then fit — as a post-bank measurement stage feeding
-  `fit_event_direct`, rather than loosening grouping tolerances.
+  Partially landed. The template bank alone could not resolve the `(v, d)`
+  degeneracy for short passes: on `scenarios/two-pass-fast.json` both
+  harmonics of the second pass were detected but locked onto a wrong
+  `(v, d)` cell, so the refined frequency ratio (≈2.11) failed the
+  harmonic-grouping test. Landed so far: the reference `trace.rs` /
+  `measure.rs` / `physics.rs` tracing subset is ported
+  (`fdop_trace.rs`, `fdop_measure.rs`, `fdop_physics.rs`, MIT+rider entry in
+  `docs/third_party.md`); each detect-level family is ridge-traced on an
+  adaptive spectrogram and fitted by the joint track-then-fit estimator,
+  with the direct estimator as fallback; families the bank split across
+  `(v, d)` cells are merged post-fit on traced parameters and refit
+  jointly; `FitMethod::TrackThenFit` is exempt from the autocorrelation
+  quality gate (traced ridge residuals are smooth by construction — the
+  reported value is kept as a diagnostic); post-fit family merges now also
+  accept same-fundamental duplicates — the bank can split one pass's
+  strongest tone into its own family while weaker tones form another, and
+  both traced fits then land on the same f0 (previously only integer-ratio
+  harmonic merges were attempted, which left `two-pass-localize` matching a
+  single aircraft ~2.2 km off); and `TrackInterpolator::velocity_at` now
+  returns a windowed least-squares slope instead of the cubic's derivative,
+  which had amplified ~0.2 s report-time jitter into tens of m/s of phantom
+  speed and rejected the truth cell at maha² ≈ 28. Hermite knot tangents
+  deliberately keep centred finite differences: least-squares tangents damp
+  jitter but bias curved legs, and the tangent feeds position while the
+  slope feeds the Doppler speed.
+  Result on `two-pass-fast.json`: traced fits land within ~1 % of truth
+  (e.g. f0 = 120.0, v = 160.0, d = 894 vs truth 120/160/894); the run
+  returns `Locatable` (~250 m observer error) at a 100 m grid. The
+  default 1 km grid — and 250 m — still return `NoFlightMatch`: the
+  `(v, d)` match bands are narrower than the cell spacing, so too few
+  hypotheses survive the gate and no two events share a cell+clock bin.
+  The failure is a cell-footprint problem, not fit quality — the traced
+  parameters are already accurate. Remaining work: a cell-aware or
+  multi-resolution coarse stage (or a principled join-cell size) so the
+  default grid resolves these bands, plus reported-velocity preference in
+  the track interpolator (both reference repos prefer reported gs/track/vs
+  over position finite differences; OpenSky supplies them, the sim feed
+  does not yet).
 
 **Exit:** a simulated pass is detected and fitted; recovered parameters agree
 with truth; covariance is sane against the CRLB; low-SNR events are down-weighted

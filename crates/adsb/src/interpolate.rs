@@ -4,8 +4,10 @@
 //! emission times. Positions are interpolated as cubics in a local
 //! East-North-Up frame anchored at the first sample, which keeps longitude
 //! wraps and latitude distortion out of the cubic. Knot velocities come from
-//! centred finite differences of the stored positions, so interpolation does
-//! not depend on the optional reported velocity fields.
+//! centred finite differences of the stored positions; the Doppler speed in
+//! [`TrackInterpolator::velocity_at`] instead comes from a windowed
+//! least-squares slope, which does not amplify ADS-B report-time jitter the
+//! way the cubic's derivative does.
 //!
 //! [`interpolate`] keeps the [`TrackSample`] entry point used by replay code;
 //! the solver seam is [`TrackInterpolator::position_ecef`], which returns the
@@ -110,7 +112,7 @@ impl TrackInterpolator {
     /// [`interpolate`]. Returns `None` outside the track's time span.
     pub fn sample_at(&self, at: UtcMillis) -> Option<TrackSample> {
         let unix_s = unix_seconds(at);
-        let (index, position, _) = self.state_at(unix_s)?;
+        let (index, position) = self.state_at(unix_s)?;
         let (position_ll, height_m) = self.frame.enu_to_geodetic(position).ok()?;
         let first = self.samples.get(index)?;
         let second = self.samples.get(index + 1)?;
@@ -144,13 +146,32 @@ impl TrackInterpolator {
     /// map the solver's seconds onto Unix time. Returns `None` outside the
     /// track's span.
     pub fn position_ecef(&self, unix_time_s: f64) -> Option<Ecef> {
-        let (_, position, _) = self.state_at(unix_time_s)?;
+        let (_, position) = self.state_at(unix_time_s)?;
         self.frame.from_enu(position).ok()
     }
 
     /// ENU velocity at `unix_time_s`, metres per second.
+    ///
+    /// A windowed least-squares slope centred on the query time, not the
+    /// cubic's derivative: report-time jitter makes neighbouring knots'
+    /// stamped intervals disagree with the true elapsed time, and the
+    /// Hermite derivative amplifies that into tens of m/s of phantom speed.
     pub(crate) fn velocity_at(&self, unix_time_s: f64) -> Option<Enu> {
-        self.state_at(unix_time_s).map(|(_, _, velocity)| velocity)
+        if !unix_time_s.is_finite() || self.knots.len() < 2 {
+            return None;
+        }
+        let first = self.knots.first()?;
+        let last = self.knots.last()?;
+        if unix_time_s < first.unix_s || unix_time_s > last.unix_s {
+            return None;
+        }
+        let centre = self
+            .knots
+            .partition_point(|knot| knot.unix_s <= unix_time_s)
+            .min(self.knots.len() - 1);
+        let lo = centre.saturating_sub(SLOPE_HALF_WINDOW);
+        let hi = (centre + SLOPE_HALF_WINDOW + 1).min(self.knots.len());
+        linear_slope(self.knots.get(lo..hi)?).ok()
     }
 
     /// Time span and interval list for closest-approach searches.
@@ -162,11 +183,11 @@ impl TrackInterpolator {
         })
     }
 
-    /// Locate the bracketing interval and evaluate the cubic.
+    /// Locate the bracketing interval and evaluate the cubic position.
     ///
-    /// Returns the sample index of the interval's first knot, the ENU
-    /// position and the ENU velocity, all at `unix_s`.
-    fn state_at(&self, unix_s: f64) -> Option<(usize, Enu, Enu)> {
+    /// Returns the sample index of the interval's first knot and the ENU
+    /// position at `unix_s`.
+    fn state_at(&self, unix_s: f64) -> Option<(usize, Enu)> {
         if !unix_s.is_finite() || self.knots.len() < 2 {
             return None;
         }
@@ -192,18 +213,19 @@ impl TrackInterpolator {
             return None;
         }
         let s = (unix_s - knot0.unix_s) / span_s;
-        Some((
-            index,
-            hermite_position(knot0, knot1, s),
-            hermite_velocity(knot0, knot1, s, span_s),
-        ))
+        Some((index, hermite_position(knot0, knot1, s)))
     }
 
     /// Fill knot velocities with centred finite differences.
     ///
     /// Interior knots use `(p[i+1] - p[i-1]) / (t[i+1] - t[i-1])`; the ends
     /// fall back to the one-sided secant. Positions are already validated, so
-    /// every span is positive.
+    /// every span is positive. The Hermite shape needs the true local
+    /// tangent: windowed least-squares slopes damp report-time jitter but
+    /// bias the tangent on curved legs, which costs more position accuracy
+    /// than the jitter costs here — [`TrackInterpolator::velocity_at`] is
+    /// where the jitter-robust slope belongs, since the Doppler speed it
+    /// feeds amplifies timing noise directly.
     fn fill_velocities(&mut self) -> Result<(), AdsbError> {
         let mut velocities = Vec::with_capacity(self.knots.len());
         let knots = &self.knots;
@@ -278,28 +300,6 @@ fn hermite_position(knot0: &Knot, knot1: &Knot, s: f64) -> Enu {
     )
 }
 
-/// Evaluate the cubic velocity at fraction `s` of the interval.
-fn hermite_velocity(knot0: &Knot, knot1: &Knot, s: f64, span_s: f64) -> Enu {
-    let s2 = s * s;
-    let dh00 = 6.0 * s2 - 6.0 * s;
-    let dh10 = 3.0 * s2 - 4.0 * s + 1.0;
-    let dh01 = -6.0 * s2 + 6.0 * s;
-    let dh11 = 3.0 * s2 - 2.0 * s;
-    enu_div(
-        enu_sum(
-            enu_sum(
-                enu_scale(knot0.position, dh00),
-                enu_scale(knot1.position, dh01),
-            ),
-            enu_sum(
-                enu_scale(knot0.velocity, dh10 * span_s),
-                enu_scale(knot1.velocity, dh11 * span_s),
-            ),
-        ),
-        span_s,
-    )
-}
-
 fn unix_seconds(utc: UtcMillis) -> f64 {
     utc.0 as f64 / 1_000.0
 }
@@ -320,11 +320,54 @@ fn lerp_optional(start: Option<f64>, end: Option<f64>, fraction: f64) -> Option<
     Some(lerp(start?, end?, fraction))
 }
 
+/// Ordinary least-squares line through the window's `(unix_s, position)`
+/// pairs, component by component.
+fn linear_slope(knots: &[Knot]) -> Result<Enu, AdsbError> {
+    let (mut t_mean, mut e_mean, mut n_mean, mut u_mean) = (0.0, 0.0, 0.0, 0.0);
+    for knot in knots {
+        t_mean += knot.unix_s;
+        e_mean += knot.position.east_m;
+        n_mean += knot.position.north_m;
+        u_mean += knot.position.up_m;
+    }
+    let count = knots.len() as f64;
+    t_mean /= count;
+    e_mean /= count;
+    n_mean /= count;
+    u_mean /= count;
+    let (mut s_tt, mut s_te, mut s_tn, mut s_tu) = (0.0, 0.0, 0.0, 0.0);
+    for knot in knots {
+        let dt = knot.unix_s - t_mean;
+        s_tt += dt * dt;
+        s_te += dt * (knot.position.east_m - e_mean);
+        s_tn += dt * (knot.position.north_m - n_mean);
+        s_tu += dt * (knot.position.up_m - u_mean);
+    }
+    if s_tt <= 0.0 {
+        return Err(AdsbError::InvalidTrack(
+            "velocity window has no time spread".to_owned(),
+        ));
+    }
+    Ok(Enu {
+        east_m: s_te / s_tt,
+        north_m: s_tn / s_tt,
+        up_m: s_tu / s_tt,
+    })
+}
+
 fn enu_sub(a: Enu, b: Enu) -> Enu {
     Enu {
         east_m: a.east_m - b.east_m,
         north_m: a.north_m - b.north_m,
         up_m: a.up_m - b.up_m,
+    }
+}
+
+fn enu_div(vector: Enu, divisor: f64) -> Enu {
+    Enu {
+        east_m: vector.east_m / divisor,
+        north_m: vector.north_m / divisor,
+        up_m: vector.up_m / divisor,
     }
 }
 
@@ -344,9 +387,10 @@ fn enu_scale(vector: Enu, factor: f64) -> Enu {
     }
 }
 
-fn enu_div(vector: Enu, divisor: f64) -> Enu {
-    enu_scale(vector, 1.0 / divisor)
-}
+/// Knots on each side of a fitted or queried point. Seven points span
+/// roughly seven seconds of a once-per-second feed: wide enough to average
+/// report-time jitter, narrow enough to track real speed changes.
+const SLOPE_HALF_WINDOW: usize = 3;
 
 #[cfg(test)]
 mod tests {
@@ -435,6 +479,40 @@ mod tests {
         // Constant ellipsoidal height is not constant ENU up: Earth curvature
         // bends the track in the tangent frame by ~v²·t/R ≈ 3 mm/s here.
         assert!(velocity.up_m.abs() < 0.01, "up {}", velocity.up_m);
+    }
+
+    #[test]
+    fn jittered_report_times_keep_velocity_stable() {
+        // A level eastbound leg at 160 m/s sampled once per second with
+        // ±200 ms report-time jitter, the degraded-feed regime. A two-point
+        // secant turns that jitter into tens of m/s of phantom speed; the
+        // windowed slope must stay within a few m/s of truth.
+        let deg_per_s = 160.0 / (111_195.0 * 52.0_f64.to_radians().cos());
+        let jitter_ms = [0, 180, -150, 120, -200, 90, -120, 200, -80, 160, -190, 110];
+        let samples: Vec<(i64, f64, f64, f64)> = (0..=60_i64)
+            .map(|i| {
+                let t = i as f64;
+                (
+                    (t * 1_000.0) as i64 + jitter_ms[(i as usize) % jitter_ms.len()],
+                    52.0,
+                    13.0 + deg_per_s * t,
+                    400.0,
+                )
+            })
+            .collect();
+        let track = track_with(samples);
+        let interp = TrackInterpolator::new(&track).expect("valid track");
+        for t_s in [10.0, 20.0, 30.0, 45.0] {
+            let velocity = interp
+                .velocity_at(BASE_MS as f64 / 1_000.0 + t_s)
+                .expect("velocity");
+            assert!(
+                (velocity.east_m - 160.0).abs() < 15.0,
+                "east velocity at {t_s} s: {}",
+                velocity.east_m
+            );
+            assert!(velocity.north_m.abs() < 15.0);
+        }
     }
 
     #[test]

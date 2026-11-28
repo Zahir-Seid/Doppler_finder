@@ -178,7 +178,10 @@ pub fn coarse_hypotheses(
                     continue;
                 };
                 let maha_squared = gaussian.mahalanobis_squared();
-                if !maha_squared.is_finite() || maha_squared > gate_squared {
+                if !maha_squared.is_finite() {
+                    continue;
+                }
+                if maha_squared > gate_squared {
                     continue;
                 }
                 // The Gaussian already validated finiteness of the fit's

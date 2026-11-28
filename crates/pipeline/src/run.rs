@@ -13,9 +13,10 @@ use adsb::FlightTrack;
 use core_types::manifest::StageTiming;
 use core_types::{AudioSeconds, CancelReason, Hertz, JobCtx, UtcMillis};
 use dsp::{FrontEndConfig, MediaDecoder, StftConfig, WhiteningConfig, spectrogram, whiten};
+use events::fit::{FitConfig, HarmonicTrack, TrackPoint, fit_event_from_seeds};
 use events::{
     DirectConfig, EventError, EventFit, EventHypothesis, QualityAssessment, QualityConfig,
-    fdop_detect, fit_event_direct,
+    fdop_detect, fdop_measure, fit_event_direct,
 };
 use geodesy::GeoidModel;
 use search::{
@@ -42,8 +43,12 @@ pub struct FrontEndSpec {
     pub whiten: WhiteningConfig,
     /// Doppler template-bank detection settings.
     pub detect: fdop_detect::DetectParams,
+    /// Ridge-measurement settings for the track-then-fit estimator (EVT-07).
+    pub measure: fdop_measure::MeasureParams,
     /// Direct parametric fit settings.
     pub fit: DirectConfig,
+    /// Track-then-fit settings (EVT-07).
+    pub track_fit: FitConfig,
     /// Quality gate settings.
     pub quality: QualityConfig,
 }
@@ -242,23 +247,16 @@ pub fn analyze(
 
     // -- fit ------------------------------------------------------------
     check(ctx)?;
-    let stage_start = Instant::now();
-    let mut fitted = Vec::with_capacity(detections.len());
-    let mut refused_fits = 0usize;
-    for detection in &detections {
-        // Harmonic family members describe the same physical pass as their
-        // primary; fitting each would duplicate the event.
-        if detection.harmonic_of.is_some() {
-            continue;
-        }
-        check(ctx)?;
-        match fit_one(&map, detection, &spec.front_end)? {
-            Some(event) => fitted.push(event),
-            None => refused_fits += 1,
-        }
-    }
-    finish(&mut timings, Stage::Fit, stage_start);
-    progress.progress(Stage::Fit, 1.0);
+    let (fitted, refused_fits) = fit_stage(
+        ctx,
+        &detections,
+        &samples,
+        spec.front_end.front_end.output_rate_hz,
+        &map,
+        &spec.front_end,
+        &mut timings,
+        progress,
+    )?;
 
     // -- match + localize ----------------------------------------------
     let retained: Vec<EventFit> = fitted
@@ -293,6 +291,54 @@ pub fn analyze(
         zmap: map,
         truncated,
     })
+}
+
+/// Fit stage: traced ridge fits per detect-level family (EVT-07), the
+/// direct-estimator fallback, then post-fit family merges.
+#[allow(clippy::too_many_arguments)]
+fn fit_stage(
+    ctx: &JobCtx,
+    detections: &[fdop_detect::Detection],
+    samples: &[f32],
+    output_rate_hz: f64,
+    map: &dsp::ZMap,
+    front_end: &FrontEndSpec,
+    timings: &mut Vec<StageTiming>,
+    progress: &dyn ProgressSink,
+) -> Result<(Vec<FittedEvent>, usize), PipelineError> {
+    let stage_start = Instant::now();
+    let mut families: Vec<FamilyFit> = Vec::new();
+    let mut fitted: Vec<FittedEvent> = Vec::new();
+    let mut refused_fits = 0usize;
+    for detection in detections {
+        // Harmonic family members describe the same physical pass as their
+        // primary; fitting each would duplicate the event.
+        if detection.harmonic_of.is_some() {
+            continue;
+        }
+        check(ctx)?;
+        // EVT-07: trace each family member's ridge and fit the joint
+        // track-then-fit model; fall back to the direct estimator when the
+        // traced fit cannot produce an event.
+        let members: Vec<&fdop_detect::Detection> = detections
+            .iter()
+            .filter(|d| d.id == detection.id || d.harmonic_of == Some(detection.id))
+            .collect();
+        let event = fit_family(samples, output_rate_hz, detection, &members, map, front_end)?;
+        match event {
+            Some(family) => families.push(family),
+            None => match fit_one(map, detection, front_end)? {
+                Some(event) => fitted.push(event),
+                None => refused_fits += 1,
+            },
+        }
+    }
+    // Families the bank split across different (v, d) grid cells merge here
+    // on their traced-fit parameters, then refit jointly (EVT-07).
+    fitted.extend(merge_families(families, map, front_end)?);
+    finish(timings, Stage::Fit, stage_start);
+    progress.progress(Stage::Fit, 1.0);
+    Ok((fitted, refused_fits))
 }
 
 /// Compose the search stages for one retained-event set (SDD 6.3).
@@ -476,8 +522,315 @@ fn finish(timings: &mut Vec<StageTiming>, stage: Stage, started: Instant) {
     });
 }
 
-/// Fit one family primary on the whitened map.
+/// A traced ridge member kept for a possible cross-family harmonic merge.
+struct TracedMember {
+    /// Detected tone frequency at CPA, hertz.
+    tone_hz: f64,
+    /// Received CPA time seed, recording seconds.
+    t0r: f64,
+    /// Grounds speed seed, m/s.
+    v: f64,
+    /// Closest-approach distance seed, metres.
+    closest_m: f64,
+    /// Traced ridge samples.
+    points: Vec<TrackPoint>,
+}
+
+/// A fitted detect-level family plus its traced members, kept so
+/// harmonic-consistent families can be merged and refit (EVT-07).
+struct FamilyFit {
+    /// The assessed fit for this family alone.
+    event: FittedEvent,
+    /// Traced members the fit used.
+    members: Vec<TracedMember>,
+}
+
+/// Trace every family member's ridge on the adaptive spectrogram.
+fn trace_members(
+    samples: &[f32],
+    sample_rate_hz: f64,
+    members: &[&fdop_detect::Detection],
+    front_end: &FrontEndSpec,
+) -> Vec<TracedMember> {
+    let sr = sample_rate_hz.round() as u32;
+    let min_points = front_end.track_fit.min_points_per_harmonic;
+    let mut out = Vec::new();
+    for det in members {
+        let Some(traced) = fdop_measure::trace_detection(samples, sr, det, &front_end.measure)
+        else {
+            continue;
+        };
+        if traced.trace.len() < min_points {
+            continue;
+        }
+        let points: Vec<TrackPoint> = traced
+            .trace
+            .t
+            .iter()
+            .zip(&traced.trace.f)
+            .filter_map(|(&t, &f)| {
+                TrackPoint::new(AudioSeconds(t), Hertz(f), TRACE_VARIANCE_HZ2).ok()
+            })
+            .collect();
+        if points.len() >= min_points {
+            out.push(TracedMember {
+                tone_hz: det.f0,
+                t0r: det.t0r,
+                v: det.v,
+                closest_m: det.d,
+                points,
+            });
+        }
+    }
+    out
+}
+
+/// Joint track-then-fit over traced members at a known fundamental.
 ///
+/// Returns `Ok(None)` on model refusals so the caller can fall back or try a
+/// different grouping.
+fn fit_traced_members(
+    map: &dsp::ZMap,
+    members: &[TracedMember],
+    fundamental_hz: f64,
+    front_end: &FrontEndSpec,
+) -> Result<Option<FittedEvent>, PipelineError> {
+    // One track per harmonic index; the longest traced ridge wins duplicates.
+    let mut tracks: Vec<HarmonicTrack> = Vec::new();
+    for member in members {
+        let harmonic = ((member.tone_hz / fundamental_hz).round() as u32).max(1);
+        let Ok(track) = HarmonicTrack::new(harmonic, member.points.clone()) else {
+            continue;
+        };
+        if let Some(existing) = tracks.iter_mut().find(|t| t.harmonic == harmonic) {
+            if existing.len() < track.len() {
+                *existing = track;
+            }
+        } else {
+            tracks.push(track);
+        }
+    }
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+
+    let mut seeds = Vec::with_capacity(members.len());
+    for member in members {
+        let harmonic = ((member.tone_hz / fundamental_hz).round() as u32).max(1);
+        seeds.push(EventHypothesis {
+            heard_at: AudioSeconds(member.t0r),
+            fundamental_hz: Hertz(member.tone_hz / f64::from(harmonic)),
+            speed_m_per_s: member.v,
+            closest_m: member.closest_m,
+        });
+    }
+    let report = match fit_event_from_seeds(
+        &tracks,
+        core_types::EventId::new_v7(),
+        &seeds,
+        &front_end.track_fit,
+    ) {
+        Ok(report) => report,
+        Err(
+            EventError::NoHypothesis
+            | EventError::SingularFit
+            | EventError::InsufficientObservations { .. }
+            | EventError::InsufficientTrackPoints { .. }
+            | EventError::ZeroLength
+            | EventError::DuplicateHarmonic(_),
+        ) => return Ok(None),
+        Err(e) => return Err(failed(Stage::Fit, e)),
+    };
+    let assessment =
+        events::assess(map, &report, &front_end.quality).map_err(|e| failed(Stage::Fit, e))?;
+    Ok(Some(FittedEvent {
+        fit: report.fit,
+        assessment,
+    }))
+}
+
+/// Fit one detect-level family by ridge tracing plus the joint
+/// track-then-fit model (EVT-07). Returns `Ok(None)` when tracing cannot
+/// produce an event so the caller can fall back to the direct estimator.
+fn fit_family(
+    samples: &[f32],
+    sample_rate_hz: f64,
+    primary: &fdop_detect::Detection,
+    members: &[&fdop_detect::Detection],
+    map: &dsp::ZMap,
+    front_end: &FrontEndSpec,
+) -> Result<Option<FamilyFit>, PipelineError> {
+    let (fundamental_hz, _) = fdop_detect::family_fit_seed(primary);
+    if !(fundamental_hz.is_finite() && fundamental_hz > 0.0) {
+        return Ok(None);
+    }
+    let traced = trace_members(samples, sample_rate_hz, members, front_end);
+    if traced.is_empty() {
+        return Ok(None);
+    }
+    let event = fit_traced_members(map, &traced, fundamental_hz, front_end)?;
+    Ok(event.map(|event| FamilyFit {
+        event,
+        members: traced,
+    }))
+}
+
+/// `PROVISIONAL(EVT-07)`: two fitted families describe the same physical
+/// pass when their heard-CPA times agree this closely. Passes in a recording
+/// are typically tens of seconds apart; traced fits land within ~2 s of truth.
+const MERGE_T0R_S: f64 = 3.0;
+/// Speed agreement for a same-pass merge, m/s — generous because single-tone
+/// fits on short or noisy ridges can be tens of m/s off.
+const MERGE_V_MPS: f64 = 50.0;
+/// Accepted ratio band for the two families' fitted fundamentals.
+const MERGE_RATIO_TOL: f64 = 0.15;
+/// Largest allowed ratio between the two families' distance seeds.
+const MERGE_D_RATIO: f64 = 2.5;
+/// Lowest candidate fundamental considered when solving a merged grouping,
+/// hertz — below this the "fundamental" is almost certainly a subharmonic of
+/// the true engine tone.
+const MIN_FUNDAMENTAL_HZ: f64 = 60.0;
+/// Highest harmonic index assigned to a member tone.
+const MAX_HARMONIC: u32 = 12;
+/// Mean per-member log-ratio residual tolerated when scoring a candidate
+/// fundamental for a merged family.
+const MERGE_FIT_TOL: f64 = 0.08;
+
+/// Score a candidate fundamental against member tone frequencies: each member
+/// takes its nearest integer harmonic, and the mean absolute log-ratio
+/// residual measures how well the set is explained.
+fn fundamental_score(members: &[TracedMember], fundamental_hz: f64) -> f64 {
+    let mut total = 0.0;
+    for member in members {
+        let mut best = f64::INFINITY;
+        for harmonic in 1..=MAX_HARMONIC {
+            let predicted = fundamental_hz * f64::from(harmonic);
+            let residual = (member.tone_hz / predicted).ln().abs();
+            if residual < best {
+                best = residual;
+            }
+        }
+        total += best;
+    }
+    total / members.len() as f64
+}
+
+/// Solve the fundamental for a merged member set: every member tone divided
+/// by small integers is a candidate; the lowest mean residual wins, with
+/// larger fundamentals preferred on ties (avoids subharmonic collapse).
+fn merged_fundamental(members: &[TracedMember]) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None; // (score, fundamental)
+    for member in members {
+        for n in 1..=6u32 {
+            let candidate = member.tone_hz / f64::from(n);
+            if !(candidate >= MIN_FUNDAMENTAL_HZ && candidate.is_finite()) {
+                continue;
+            }
+            let score = fundamental_score(members, candidate);
+            let better = match best {
+                None => true,
+                Some((s, f)) => score < s - 1e-9 || ((score - s).abs() <= 1e-9 && candidate > f),
+            };
+            if better {
+                best = Some((score, candidate));
+            }
+        }
+    }
+    best.and_then(|(score, f)| (score <= MERGE_FIT_TOL).then_some(f))
+}
+
+/// Merge detect-level families whose fitted events are harmonic-consistent:
+/// same heard-CPA time, compatible speed/distance seeds and fundamentals in a
+/// near-integer ratio. The detect-level grouping keys on grid `(v, d)` seeds,
+/// which diverge on short passes; traced fits recover precise values, so the
+/// merge runs here and the combined member set is refit jointly.
+fn merge_families(
+    families: Vec<FamilyFit>,
+    map: &dsp::ZMap,
+    front_end: &FrontEndSpec,
+) -> Result<Vec<FittedEvent>, PipelineError> {
+    let mut families = families;
+    'outer: loop {
+        for i in 0..families.len() {
+            for j in (i + 1)..families.len() {
+                // Merge check and pooled members while both families are
+                // borrowed; the merge commits below once the refit succeeds.
+                let pooled = {
+                    let (Some(first), Some(second)) = (families.get(i), families.get(j)) else {
+                        continue;
+                    };
+                    let (a, b) = (&first.event.fit, &second.event.fit);
+                    let dt0r = (a.heard_at.0 - b.heard_at.0).abs();
+                    if dt0r > MERGE_T0R_S {
+                        continue;
+                    }
+                    let dv = (a.speed_m_per_s - b.speed_m_per_s).abs();
+                    if dv > MERGE_V_MPS {
+                        continue;
+                    }
+                    let (lo, hi) = if a.fundamental_hz.0 <= b.fundamental_hz.0 {
+                        (a.fundamental_hz.0, b.fundamental_hz.0)
+                    } else {
+                        (b.fundamental_hz.0, a.fundamental_hz.0)
+                    };
+                    let ratio = hi / lo;
+                    // ratio ≈ 1 accepts same-fundamental duplicates: the
+                    // bank can split one pass's strongest tone into its own
+                    // family while the weaker tones form another, and both
+                    // traced fits then land on the same f0. Genuinely equal
+                    // fundamentals agree to a percent or two, so the band is
+                    // tighter than the harmonic-ratio tolerance.
+                    let harmonic_consistent = if ratio <= 1.05 {
+                        true
+                    } else {
+                        let k = ratio.round();
+                        k >= 2.0 && (ratio - k).abs() <= MERGE_RATIO_TOL
+                    };
+                    if !harmonic_consistent {
+                        continue;
+                    }
+                    let d_lo = a.closest_m.0.min(b.closest_m.0);
+                    let d_hi = a.closest_m.0.max(b.closest_m.0);
+                    if !(d_lo > 0.0 && (d_hi / d_lo) <= MERGE_D_RATIO) {
+                        continue;
+                    }
+                    let mut members: Vec<TracedMember> = Vec::new();
+                    members.extend(first.members.iter().map(clone_member));
+                    members.extend(second.members.iter().map(clone_member));
+                    merged_fundamental(&members).map(|fundamental| (fundamental, members))
+                };
+                let Some((fundamental, members)) = pooled else {
+                    continue;
+                };
+                let Some(event) = fit_traced_members(map, &members, fundamental, front_end)? else {
+                    continue;
+                };
+                families.remove(j);
+                families.remove(i);
+                families.insert(i, FamilyFit { event, members });
+                continue 'outer;
+            }
+        }
+        break;
+    }
+    Ok(families.into_iter().map(|f| f.event).collect())
+}
+
+fn clone_member(member: &TracedMember) -> TracedMember {
+    TracedMember {
+        tone_hz: member.tone_hz,
+        t0r: member.t0r,
+        v: member.v,
+        closest_m: member.closest_m,
+        points: member.points.clone(),
+    }
+}
+
+/// Per-point frequency variance for traced ridge samples.
+/// `PROVISIONAL(EVT-07)`: the reference derives measurement noise per frame;
+/// a constant keeps every point equally weighted until that lands.
+const TRACE_VARIANCE_HZ2: f64 = 0.25;
+
 /// `None` means the event model refused this candidate: its seed is
 /// unphysical, the modelled curve leaves the map, or the Hessian is singular.
 /// Those are event-level refusals, not stage failures, so the caller keeps the

@@ -52,6 +52,10 @@ struct EvalReport {
     position_error_m: Option<f64>,
     /// Whether the truth observer lies inside the 95% ellipse.
     truth_inside_95: Option<bool>,
+    /// Squared Mahalanobis distance of the truth under the reported
+    /// ellipse (`rᵀ·ellipse95⁻¹·r`); `≤ χ²₂(0.95) ≈ 5.991` means inside.
+    /// This is the per-sample `d²` FR-SL-04's `fit_kappa` consumes.
+    truth_mahalanobis_95: Option<f64>,
     /// Whether the verdict is the honest one for this scenario: a
     /// locatable answer on real passes, refusal only when evidence is thin.
     verdict_correct: bool,
@@ -72,41 +76,42 @@ pub fn run(args: &EvalArgs) -> Result<()> {
     )
     .with_context(|| format!("{} is not a result payload", args.result.display()))?;
 
-    let (localized, position_error_m, truth_inside_95) = match &result.location {
-        pipeline::Location::Research {
-            observer,
-            ellipse_95,
-            ..
-        } => {
-            let frame = LocalFrame::wgs84(truth.observer.position)
-                .context("could not build local frame")?;
-            let truth_enu = frame
-                .to_enu(truth.observer.position, 0.0)
-                .context("truth position failed")?;
-            let est_enu = frame.to_enu(*observer, 0.0).context("estimate failed")?;
-            let error =
-                (est_enu.east_m - truth_enu.east_m).hypot(est_enu.north_m - truth_enu.north_m);
-            // Mahalanobis check of the truth against the reported ellipse.
-            let dx = est_enu.east_m - truth_enu.east_m;
-            let dy = est_enu.north_m - truth_enu.north_m;
-            let inside = match ellipse_95 {
-                [[a, b], [c, d]]
-                    if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() =>
-                {
-                    let det = a * d - b * c;
-                    if det > 0.0 {
-                        let quad = (d * dx * dx - 2.0 * b * dx * dy + a * dy * dy) / det;
-                        Some(quad <= 5.991) // chi2_2 95%
-                    } else {
-                        None
+    let (localized, position_error_m, truth_inside_95, truth_mahalanobis_95) =
+        match &result.location {
+            pipeline::Location::Research {
+                observer,
+                ellipse_95,
+                ..
+            } => {
+                let frame = LocalFrame::wgs84(truth.observer.position)
+                    .context("could not build local frame")?;
+                let truth_enu = frame
+                    .to_enu(truth.observer.position, 0.0)
+                    .context("truth position failed")?;
+                let est_enu = frame.to_enu(*observer, 0.0).context("estimate failed")?;
+                let error =
+                    (est_enu.east_m - truth_enu.east_m).hypot(est_enu.north_m - truth_enu.north_m);
+                // Mahalanobis check of the truth against the reported ellipse.
+                let dx = est_enu.east_m - truth_enu.east_m;
+                let dy = est_enu.north_m - truth_enu.north_m;
+                let (inside, mahalanobis) = match ellipse_95 {
+                    [[a, b], [c, d]]
+                        if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() =>
+                    {
+                        let det = a * d - b * c;
+                        if det > 0.0 {
+                            let quad = (d * dx * dx - 2.0 * b * dx * dy + a * dy * dy) / det;
+                            (Some(quad <= 5.991), Some(quad)) // chi2_2 95%
+                        } else {
+                            (None, None)
+                        }
                     }
-                }
-                _ => None,
-            };
-            (true, Some(error), inside)
-        }
-        _ => (false, None, None),
-    };
+                    _ => (None, None),
+                };
+                (true, Some(error), inside, mahalanobis)
+            }
+            _ => (false, None, None, None),
+        };
 
     // A locatable verdict is honest when the scenario really has passes;
     // NotLocatable is a miss on clean multi-pass audio but correct when the
@@ -135,6 +140,7 @@ pub fn run(args: &EvalArgs) -> Result<()> {
         localized,
         position_error_m,
         truth_inside_95,
+        truth_mahalanobis_95,
         verdict_correct,
         truncated: result.truncated,
     };

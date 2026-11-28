@@ -20,7 +20,7 @@ use dsp::ZMap;
 
 use crate::detect::EventHypothesis;
 use crate::error::EventError;
-use crate::fit::{FitReport, Parameters};
+use crate::fit::{FitMethod, FitReport, Parameters};
 use crate::sampling;
 
 /// A bounded quality score.
@@ -213,11 +213,23 @@ pub fn assess(
 
     let (curve_snr_db, harmonic_count) = curve_statistics(map, report, config);
     let residual_autocorrelation = report.residual_autocorrelation.clamp(-1.0, 1.0);
+    // EVT-07: ridge-traced residuals are temporally correlated by
+    // construction — the guided trace is itself a smoothed estimate, so
+    // neighbouring frequency errors move together. Lag-1 autocorrelation
+    // therefore does not indicate unexplained structure for a track fit the
+    // way it does for a whitened-map fit; the reference gates measured events
+    // on side coverage, drop traversal and fit RMS instead. Report the value
+    // but do not score or gate on it for `TrackThenFit`.
+    let gated_autocorrelation = if report.method == FitMethod::TrackThenFit {
+        0.0
+    } else {
+        residual_autocorrelation
+    };
     let covariance_inflation = report.covariance_scale;
     let components = score_components(
         curve_snr_db,
         harmonic_count,
-        residual_autocorrelation,
+        gated_autocorrelation,
         covariance_inflation,
         config,
     );
@@ -226,7 +238,7 @@ pub fn assess(
     let reasons = gate_reasons(
         curve_snr_db,
         harmonic_count,
-        residual_autocorrelation,
+        gated_autocorrelation,
         covariance_inflation,
         quality.score,
         config,
