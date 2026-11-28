@@ -268,6 +268,85 @@ fn cli_05_progress_is_reported_on_stderr() {
     );
 }
 
+const TWO_PASS_SCENARIO: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scenarios/two-pass-localize.json"
+);
+
+/// FR-DM-01: a two-pass harmonic-rich recording must produce two harmonic
+/// families (not one event per tone) and localize the observer. This is the
+/// durable end-to-end proof for the fdop_detect port; the truth-inside-ellipse
+/// check is deliberately absent — that is the κ/coverage calibration gap
+/// tracked under FR-SL-04/G2.
+#[test]
+fn fr_dm_01_two_pass_recording_groups_harmonics_and_localizes() {
+    let sim = scratch_dir("frdm01-sim");
+    status_of(
+        &doppler()
+            .args([
+                "sim",
+                TWO_PASS_SCENARIO,
+                "--out",
+                str_path(&sim),
+                "--noise-snr-db",
+                "20",
+                "--feed-jitter-s",
+                "0.2",
+            ])
+            .output()
+            .expect("spawn doppler sim"),
+        "sim",
+    );
+    let out = analyze_artifacts(&sim, "frdm01-analyze", "1764000000", true);
+
+    let result = read_json(&out.join("result.json"));
+    assert_eq!(result["verdict"].as_str(), Some("Locatable"));
+    assert_eq!(result["reason_codes"].as_array().expect("reasons").len(), 0);
+    assert_eq!(result["truncated"].as_bool(), Some(false));
+
+    // At least two retained events must carry a harmonic family — this is the
+    // proof that tones of the same pass were grouped, not filed separately.
+    let family_events = result["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|event| {
+            event["retained"].as_bool() == Some(true)
+                && event["harmonic_count"].as_i64().unwrap_or(0) >= 2
+        })
+        .count();
+    assert!(
+        family_events >= 2,
+        "expected two harmonic families, got {family_events}"
+    );
+
+    // The localized observer must be within 1 km of the simulated truth.
+    let truth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sim.join("truth.json")).expect("truth"))
+            .expect("truth parses");
+    let research = &result["location"]["research"]["observer"];
+    let (lat, lon) = (
+        research["lat_deg"].as_f64().expect("lat"),
+        research["lon_deg"].as_f64().expect("lon"),
+    );
+    let (tlat, tlon) = (
+        truth["observer"]["position"]["lat_deg"]
+            .as_f64()
+            .expect("truth lat"),
+        truth["observer"]["position"]["lon_deg"]
+            .as_f64()
+            .expect("truth lon"),
+    );
+    let dlat = (lat - tlat).to_radians();
+    let dlon = (lon - tlon).to_radians();
+    let mean_lat = (lat + tlat).to_radians() / 2.0;
+    let error_m = 6_371_000.0 * (dlat * dlat + (dlon * mean_lat.cos()).powi(2)).sqrt();
+    assert!(
+        error_m <= 1_000.0,
+        "observer error {error_m:.0} m exceeds 1 km"
+    );
+}
+
 #[test]
 fn cli_eval_reports_single_run_evidence() {
     let sim = sim_artifacts("eval");

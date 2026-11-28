@@ -1,0 +1,34 @@
+{
+  "name": "two-pass-localize",
+  "seed": 7,
+  "duration_s": 70.0,
+  "observer": {
+    "position": {
+      "lat_deg": 52.0,
+      "lon_deg": 13.0
+    },
+    "ear_height_m": 1.7
+  },
+  "passes": [
+    {
+      "callsign": "P1",
+      "velocity_m_per_s": 90.0,
+      "closest_approach_m": 500.0,
+      "offset_s": 20.0,
+      "altitude_m": 500.0,
+      "heading_deg": 90.0,
+      "fundamental_hz": 110.0,
+      "harmonics": [1.0, 0.6, 0.3]
+    },
+    {
+      "callsign": "P2",
+      "velocity_m_per_s": 95.0,
+      "closest_approach_m": 700.0,
+      "offset_s": 48.0,
+      "altitude_m": 550.0,
+      "heading_deg": 80.0,
+      "fundamental_hz": 125.0,
+      "harmonics": [1.0, 0.6, 0.3]
+    }
+  ]
+}
