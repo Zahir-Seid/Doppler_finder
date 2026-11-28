@@ -429,8 +429,25 @@ never on `search` or `pipeline`.
   Tests: `fdop_detect::tests::family_seed_recovers_a_third_harmonic_fundamental`,
   `fdop_detect::tests::family_seed_keeps_a_missing_fundamental_out_of_the_fit`,
   `fdop_detect::tests::grouping_promotes_the_lowest_tone_to_family_parent`,
-  `pip_01_noise_run_completes_with_timings_and_no_location`; a two-pass
-  simulated recording now groups two harmonic families and localizes.
+  `pip_01_noise_run_completes_with_timings_and_no_location`.
+  End-to-end proof: `scenarios/two-pass-localize.json` through `sim` +
+  `analyze` groups two harmonic families and returns `Locatable`
+  (observer error ~450 m); asserted by
+  `fr_dm_01_two_pass_recording_groups_harmonics_and_localizes` in
+  `crates/cli/tests/cli_smoke.rs` (commit `0b8126d`). The
+  truth-inside-95%-ellipse check is
+  deliberately absent: the provisional ellipse is overconfident on this
+  fixture, which is the κ/coverage calibration gap under FR-SL-04/G2.
+  Known recall limitation: `scenarios/two-pass-fast.json` (fast passes,
+  `d/v ≈ 6 s`) still returns `NoFlightMatch` — see EVT-07.
+- **EVT-07** `[ ]` Ridge-tracing measurement stage (FR-DM-01, FR-DM-02).
+  The template bank alone cannot resolve the `(v, d)` degeneracy for short
+  passes: on `scenarios/two-pass-fast.json` both harmonics of the second pass
+  are detected but lock onto a wrong `(v, d)` cell, so the refined frequency
+  ratio (≈2.11) fails the harmonic-grouping test and the pass contributes no
+  family. Port the reference `trace.rs`/`measure.rs` approach — follow the
+  actual spectral ridge, then fit — as a post-bank measurement stage feeding
+  `fit_event_direct`, rather than loosening grouping tolerances.
 
 **Exit:** a simulated pass is detected and fitted; recovered parameters agree
 with truth; covariance is sane against the CRLB; low-SNR events are down-weighted
@@ -737,7 +754,9 @@ needed by G1/G2.
   `result.json`, `manifest.json` and off-compute-path figures. Tests:
   `fr_in_02_analyze_uses_feed_window_and_region`,
   `fr_in_03_known_start_is_recorded_in_the_manifest`,
-  `fr_out_04_result_and_manifest_are_exported`.
+  `fr_out_04_result_and_manifest_are_exported`,
+  `fr_dm_01_two_pass_recording_groups_harmonics_and_localizes` (commit
+  `0b8126d`).
 - **CLI-03** `[x]` `ingest` command (FR-DA-01, FR-DA-04).
   Commit `048ae0f`. Fills the local Parquet store
   from a local `.tar` or directory of `trace_full_*` members by source, date
