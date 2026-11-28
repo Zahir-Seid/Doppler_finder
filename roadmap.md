@@ -44,8 +44,9 @@ faint events), `FR-DM-06` (quality score and gate), `FR-DA-01` (ADS-B ingest
 with sampling and latency in the manifest), `FR-DA-02` (geoid and
 DEM), `FR-DA-03` (measured atmosphere with flagged fallback) and
 `FR-DA-04` (Parquet track store and offline replay). The v0 partial
-rows are `FR-OUT-04`, `FR-SIM-02` and `FR-SIM-04`;
-`NFR-04` (v0–v1) is also partial, and `FR-IN-01` is v1.
+rows are `FR-SIM-02` and `FR-SIM-04`; `FR-IN-02`, `FR-IN-03`,
+`FR-OUT-04` and `NFR-04` (v0–v1) now close with the local CLI.
+`FR-IN-01` is v1.
 `FR-DM-01` closed with
 EVT-01, `FR-DM-02`/`FR-DM-04` with EVT-02, `FR-DM-05` with EVT-03,
 `FR-DM-06` with EVT-04 and `FR-DM-03` with EVT-05: the detector runs on the
@@ -79,21 +80,21 @@ closing T-4's flag half (the Addis measurement itself stays open).
 | `acoustics` | Partial | Atmosphere, emission-time Doppler, retarded-time solver, weather adapter with path-projected wind and flagged fallback |
 | `sim` | Partial | Synthesis, noise, absorption, WAV/truth export, degraded feed, CRLB, one golden scenario |
 | `dsp` | Partial | Kaiser/Hann windows, real STFT with zero-padding and sub-bin frequency, per-bin whitening, ridge ladder, FFmpeg decoder seam; band-limit, rational resampling and DC removal |
-| `events` | Partial | Detector over the z-map, joint track-then-fit estimator, direct power estimator and quality gate; `Event`, `EventFit`, `EventObservation`, `EventQuality` |
+| `events` | Partial | Matched-filter flyover detector (`fdop_detect`) feeding the direct fit, plus the z-map detector, joint track-then-fit estimator and quality gate; `Event`, `EventFit`, `EventObservation`, `EventQuality` |
 | `adsb` | Partial | `TrackSource`, track model; allow-listed OpenSky states client with bounded retries and size caps; sampling median and p90 statistics; partitioned Parquet track store with offline replay and per-source/day ingest statistics; Hermite interpolation, derived legs, closest-approach prediction and region support flags; adsb.lol dump ingest and the Open-Meteo weather fetch adapter |
 | `search` | Types only | `LocalizationEstimate`, `Verdict`, thresholds |
-| `pipeline` | Types only | Stages, manifest re-export, progress trait, budgets |
+| `pipeline` | Partial | `analyze` orchestration (ingest/decode/detect/fit/match/localize), run manifest, result payload, figures and budgets |
 | `store` | Types only | Job records/repository trait, limits, retention |
 | `runtime` | Partial | `Scope`, cancellation bridge, timeout wrapper |
 | `api` | Stub | `/healthz`, `/v1/health`, `/v1/version` |
 | `worker` | Stub | Heartbeat and graceful shutdown only |
-| `cli` | Stub | Argument parsing; commands log “not implemented” |
+| `cli` | Partial | `sim`, `analyze`, `ingest` and per-run `eval` commands with stderr progress, Ctrl-C cancellation and `--offline` |
 
 Quality gates on the current tree: `cargo fmt --check`, `clippy -D warnings` and
-the full test suite pass. 317 tests pass (37 acoustics, 29 core-types, 74 dsp
-unit, 1 M2 exit, 29 events unit, 2 M3 exit, 30 geodesy, 61 adsb, 52 sim unit,
-2 sim golden). `cargo deny` and `cargo audit`
-run in CI. The toolchain stays on stable Rust 1.99.1 with no nightly features
+the full test suite pass. 414 tests pass (37 acoustics, 29 core-types, 74 dsp
+unit, 1 M2 exit, 32 events unit, 2 M3 exit, 30 geodesy, 61 adsb, 9 CLI smoke,
+18 pipeline, 67 search, 52 sim unit, 2 sim golden). `cargo deny check` passes;
+`cargo audit` runs in CI. The toolchain stays on stable Rust 1.99.1 with no nightly features
 (NFR-05).
 
 ### 1.3 What “done” means here
@@ -333,7 +334,7 @@ deterministic.
 
 ### M3 — Event measurement
 
-**Status:** `[x]` done; EVT-01 to EVT-05 and the end-to-end exit test pass.
+**Status:** `[x]` done; EVT-01 to EVT-06 and the end-to-end exit test pass.
 
 Read SDD section 5. `events` may depend on `dsp`, `acoustics` and `core-types`,
 never on `search` or `pipeline`.
@@ -412,6 +413,24 @@ never on `search` or `pipeline`.
   noise-only recording must be rejected.
   Tests: `m3_exit_a_simulated_pass_is_detected_fitted_and_scored` and
   `m3_exit_noise_alone_is_not_detected`.
+- **EVT-06** `[x]` Automatic flyover detector on decoded audio (FR-DM-01).
+  Commit recorded in the following docs commit. `events::fdop_detect` ports
+  the matched-filter bank from `fdop-core/src/detect.rs` with local `Spec`,
+  STFT and physics helpers, rayon removed and recovery scans omitted; the
+  library is documented as a port and adds no dependency. `analyze` now runs
+  it instead of the z-map detector and seeds `fit_event_direct` from each
+  harmonic family. Families are rebuilt after linear refinement and grouped
+  from the lowest observed tone, so stored ratios match the refined `f0`;
+  `family_fit_seed` uses a small-denominator search rather than a continued
+  fraction, which recovers 1/3 and 2/3 harmonics after ridge refinement.
+  A singular or unphysical per-event fit is an event refusal, counted in
+  `AnalyzeOutcome::refused_fits`, not a run failure. Thresholds stay
+  `PROVISIONAL(G1)`.
+  Tests: `fdop_detect::tests::family_seed_recovers_a_third_harmonic_fundamental`,
+  `fdop_detect::tests::family_seed_keeps_a_missing_fundamental_out_of_the_fit`,
+  `fdop_detect::tests::grouping_promotes_the_lowest_tone_to_family_parent`,
+  `pip_01_noise_run_completes_with_timings_and_no_location`; a two-pass
+  simulated recording now groups two harmonic families and localizes.
 
 **Exit:** a simulated pass is detected and fitted; recovered parameters agree
 with truth; covariance is sane against the CRLB; low-SNR events are down-weighted
@@ -668,12 +687,11 @@ needed by G1/G2.
   budgets, verdict thresholds, calibration). Cancellation is checked at every
   stage boundary and inside the fit loop; the job deadline is enforced at the
   same points and the mode wall-time limit after the last stage. Every stage
-  reports `StageTiming`s and `ProgressSink` completions. `events::detect_events`
-  is the new multi-event driver the detect stage needs: it suppresses each
-  accepted curve in the z-map and re-searches until rejection or the event
-  cap. The silence term is honestly absent (`None` per candidate) until a
-  per-candidate silence pass is wired. Render is PIP-05. Tests:
-  `crates/pipeline/tests/pip_01.rs`.
+  reports `StageTiming`s and `ProgressSink` completions. `events::fdop_detect`
+  supplies the detect stage's harmonic families from decoded audio; the old
+  z-map detector stays available in the event crate. The silence term is
+  honestly absent (`None` per candidate) until a per-candidate silence pass is
+  wired. Render is PIP-05. Tests: `crates/pipeline/tests/pip_01.rs`.
 - **PIP-02** `[x]` Run manifest (NFR-04).
   `pipeline::manifest::build_manifest` fills `RunManifest` from
   `ManifestInputs` (job id, git commit, crate version, parameter hash, seed,
@@ -707,24 +725,39 @@ needed by G1/G2.
   ellipse with semi-major label) when a refined solution exists. Figures are
   off the compute path: the caller invokes them on the retained
   `AnalyzeOutcome`. Tests: `crates/pipeline/tests/pip_05.rs`.
-- **CLI-01** `[ ]` `sim` command (FR-SIM-01, FR-SIM-03, FR-SIM-04).
-  Load a scenario JSON and seed; write WAV, truth JSON, degraded feed and CRLB
-  report. Expose noise/absorption settings. This is the first end-to-end use of
-  the existing simulator.
-- **CLI-02** `[ ]` `analyze` command (FR-IN-02, FR-IN-03, FR-OUT-04).
-  Media path, local date/UTC window, coarse region, optional known time; run the
-  pipeline; write result JSON and manifest; print the verdict and evidence.
-- **CLI-03** `[ ]` `ingest` command (FR-DA-01, FR-DA-04).
-  Source, date window and region; fill the cache; record source statistics.
-- **CLI-04** `[ ]` `eval` command (G1, G2, G3).
-  Re-run a scenario suite or manifest set; emit coverage, error and confusion
-  tables as machine-readable JSON plus a human summary.
-- **CLI-05** `[ ]` Progress, cancellation and offline mode (NFR-02, NFR-04).
-  Ctrl-C cancels cleanly; progress goes to stderr; `--offline` uses caches only.
+- **CLI-01** `[x]` `sim` command (FR-SIM-01, FR-SIM-03, FR-SIM-04).
+  Commit recorded in the following docs commit. Loads a scenario JSON and seed;
+  writes WAV, truth JSON, degraded feed and CRLB report. Noise, absorption and
+  every feed error source are flags. Tests: `cli_sim_produces_all_artifacts`,
+  `cli_sim_rejects_a_missing_scenario` in `crates/cli/tests/cli_smoke.rs`.
+- **CLI-02** `[x]` `analyze` command (FR-IN-02, FR-IN-03, FR-OUT-04).
+  Commit recorded in the following docs commit. Takes a media path, a degraded
+  feed anchored by `--start-unix` (or a local track store), a coarse bbox, an
+  optional DEM/geoid and a disclosure mode; runs the pipeline and writes
+  `result.json`, `manifest.json` and off-compute-path figures. Tests:
+  `fr_in_02_analyze_uses_feed_window_and_region`,
+  `fr_in_03_known_start_is_recorded_in_the_manifest`,
+  `fr_out_04_result_and_manifest_are_exported`.
+- **CLI-03** `[x]` `ingest` command (FR-DA-01, FR-DA-04).
+  Commit recorded in the following docs commit. Fills the local Parquet store
+  from a local `.tar` or directory of `trace_full_*` members by source, date
+  and tile, and writes `ingest-runs.json` with measured sampling statistics.
+  Test: `fr_da_01_ingest_fills_the_local_track_store`.
+- **CLI-04** `[~]` `eval` command (G1, G2, G3).
+  Commit recorded in the following docs commit. Single-run evaluation reads a
+  truth/result pair and reports verdict correctness, observer error and
+  whether truth lies in the reported 95% ellipse as JSON plus a stderr
+  summary. The scenario-suite driver that computes the G1/G2 aggregate tables
+  remains M7 work. Test: `cli_eval_reports_single_run_evidence`.
+- **CLI-05** `[x]` Progress, cancellation and offline mode (NFR-02, NFR-04).
+  Commit recorded in the following docs commit. Ctrl-C cancels through the
+  shared `Cancel` flag; stage progress and summaries go to stderr;
+  `--offline` adds no network calls. Tests: `cli_05_progress_is_reported_on_stderr`,
+  `nfr_04_offline_analyze_matches_an_online_run`.
 
 **Exit:** `cli sim` produces all artifacts; `cli analyze` runs a simulated WAV
-through the full pipeline; the same manifest reproduces the same result; `cli
-eval` computes a coverage table.
+through the full pipeline and reproduces the same scientific result offline;
+`cli eval` reports single-run evidence. Aggregate coverage tables are M7.
 
 ### M7 — v0 validation and gates
 

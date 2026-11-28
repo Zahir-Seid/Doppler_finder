@@ -7,6 +7,7 @@
 pub mod detect;
 pub mod direct;
 pub mod error;
+pub mod fdop_detect;
 pub mod fit;
 pub mod quality;
 pub(crate) mod sampling;

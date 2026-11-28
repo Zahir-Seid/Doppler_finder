@@ -51,6 +51,7 @@ fn outcome_with_localize() -> pipeline::AnalyzeOutcome {
             fit: event_fit(),
             assessment: assessment(true),
         }],
+        refused_fits: 0,
         localize: Some(LocalizeOutcome {
             scored: Vec::new(),
             join_candidates: Vec::new(),
@@ -202,6 +203,7 @@ fn pip_03_no_localize_is_not_locatable_with_reason() {
     let outcome = pipeline::AnalyzeOutcome {
         detections: Vec::new(),
         events: Vec::new(),
+        refused_fits: 0,
         localize: None,
         stage_timings: Vec::new(),
         zmap: tiny_zmap(),

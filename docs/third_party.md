@@ -33,8 +33,8 @@ locked version before release.
 | `nalgebra` | Apache-2.0 | Linear algebra and covariance | In `sim` (0.35) for the Fisher matrix and in `events` for the fit normal equations |
 | `realfft` | MIT | Real FFT for the STFT | In `dsp` (3.5.1) |
 | `rustfft` | MIT OR Apache-2.0 | FFT engine behind `realfft` | Indirect, via `realfft` (6.4.1) |
-| `arrow` | Apache-2.0 | Columnar track store | In `adsb` (60) with default features off |
-| `parquet` | Apache-2.0 | Track file format | In `adsb` (60) with default features off, `arrow` and `snap` compression |
+| `arrow` | Apache-2.0 | Columnar track store | In `adsb` (60.2.0) with default features off |
+| `parquet` | Apache-2.0 | Track file format | In `adsb` (60.2.0) with default features off, `arrow` and `snap` compression; 60.2.0 patches RUSTSEC-2026-0595 |
 | `sqlx` | MIT OR Apache-2.0 | Relational repositories | Approved, later |
 | `reqwest` | MIT OR Apache-2.0 | ADS-B archive client | In `adsb` (0.12) with blocking and `rustls-tls-native-roots` |
 | `rustls` | Apache-2.0 OR MIT OR ISC | TLS for `reqwest` | Indirect, via `reqwest` (0.12) |
@@ -52,7 +52,7 @@ locked version before release.
 | `flate2` | MIT OR Apache-2.0 | Gzip members inside adsb.lol dump tars | In `adsb` (1.x) |
 | `tar` | MIT OR Apache-2.0 | Walk adsb.lol `globe_history` tar archives | In `adsb` (0.4) |
 | `image` | MIT OR Apache-2.0 | Spectrogram and map figures | Candidate, verify at lock |
-| `plotters` | MIT | Figures, if `image` is not enough | Candidate, verify at lock |
+| `plotters` | MIT | Figures in `pipeline` | In `pipeline` (0.3) with `svg_backend` only; `ttf` is off so no `font-kit` or `ttf-parser` enters the build |
 | `metrics` | MIT | Prometheus counters for FR-OP-03 | Candidate, verify at lock |
 | `tower` | MIT | Axum middleware and limits | Approved, later |
 
@@ -63,6 +63,14 @@ locked version before release.
   compression. `arrow` and `parquet` also pull the Apache-2.0/MIT
   `arrow-*` crates plus `chrono`, `half`, `flatbuffers` and `lexical-*`; all
   are inside the `deny.toml` allow-list and are covered by `cargo deny check`.
+- `ahash` (MIT OR Apache-2.0), reached from `arrow`, can enable
+  `const-random`/`const-random-macro` (MIT OR Apache-2.0), which pull
+  `tiny-keccak` (CC0-1.0) for compile-time seeds. CC0 is in the allow-list;
+  no font parsing or untrusted font input is involved in the SVG figures.
+- RUSTSEC-2026-0543 (chrono unmaintained, no known vulnerability and no safe
+  upgrade) is ignored in `deny.toml`: chrono is transitive from arrow/parquet
+  60.2.0 and the track store parses its own timestamps. Revisit when arrow
+  drops chrono. See `deny.toml` for the scoped exception.
 
 ### Excluded or conditional
 
@@ -113,6 +121,14 @@ licences.
   pipeline, geoid conversion, engine filtering and leg-boundary events.
   Changes: single-threaded, `FlightTrack`/`TrackSample` output, our flag
   bits, ellipsoidal altitude kept as reported.
+- **`crates/events/src/fdop_detect.rs`** is ported from
+  `franken_doppler_finder/crates/fdop-core/src/detect.rs`, © 2026 Jeffrey
+  Emanuel, under the same **MIT License with OpenAI/Anthropic Rider** (full
+  text in `Local/franken_doppler_finder/LICENSE`). The port keeps the survey,
+  template bank, acceptance, harmonic grouping, `path_score` and `refine`
+  logic; it drops rayon, the `Trace`-based recovery scans and the
+  `fdop-types`/`fdop-core` helper crates, replacing those helpers locally.
+  No new dependency was added for the port.
 - The rider is part of the licence conditions: distributions of derivative
   works must carry it unmodified, and it denies rights to OpenAI, Anthropic
   and their affiliates. Cognition is not a Restricted Party. Because the
@@ -120,9 +136,9 @@ licences.
   own licence terms inside this AGPL project; the rest of the crate is
   unaffected.
 - `Local/franken_doppler_finder` otherwise remains a functional reference
-  only: git-ignored, no other source pasted. Any further reuse requires a
-  proposal, a licence check and an entry in this file before the code lands
-  (PRD D-2, Norms section 1).
+  only: git-ignored, no other source pasted beyond the two ported files named
+  above. Any further reuse requires a proposal, a licence check and an entry in
+  this file before the code lands (PRD D-2, Norms section 1).
 - The architecture diagram in `docs/assets/architecture.png` is part of this
   project's documentation. Record its source if it was generated elsewhere.
 

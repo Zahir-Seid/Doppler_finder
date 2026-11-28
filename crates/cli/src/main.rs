@@ -1,12 +1,22 @@
 //! Local analysis, simulation, ingest and evaluation CLI.
 //!
-//! FR-OUT-04. Commands parse their arguments and report the requested work;
-//! each command is wired to the pipeline or simulator as that stage lands.
+//! FR-OUT-04. Commands parse their arguments, report progress on stderr and
+//! write machine-readable artefacts; Ctrl-C cancels the running job through
+//! the same [`core_types::Cancel`] flag the pipeline polls (CLI-05).
 
-use std::path::PathBuf;
+mod analyze_cmd;
+mod common;
+mod eval_cmd;
+mod ingest_cmd;
+mod sim_cmd;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+
+use analyze_cmd::AnalyzeArgs;
+use eval_cmd::EvalArgs;
+use ingest_cmd::IngestArgs;
+use sim_cmd::SimArgs;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,74 +42,18 @@ enum Command {
     Eval(EvalArgs),
 }
 
-#[derive(Debug, Args)]
-struct AnalyzeArgs {
-    /// Input audio or video file.
-    path: PathBuf,
-    /// Optional known recording start in UTC, ISO-8601.
-    #[arg(long)]
-    start: Option<String>,
-}
-
-#[derive(Debug, Args)]
-struct SimArgs {
-    /// Scenario JSON file.
-    scenario: PathBuf,
-    /// Output directory for audio and ground truth.
-    #[arg(long, default_value = "data/runs")]
-    out: PathBuf,
-}
-
-#[derive(Debug, Args)]
-struct IngestArgs {
-    /// Archive source name.
-    #[arg(long, default_value = "opensky")]
-    source: String,
-    /// Track cache directory.
-    #[arg(long, default_value = "data/tracks")]
-    out: PathBuf,
-}
-
-#[derive(Debug, Args)]
-struct EvalArgs {
-    /// Run manifest JSON to evaluate.
-    manifest: PathBuf,
-}
-
 fn main() {
     init_tracing();
     let cli = Cli::parse();
-    let budget_s = pipeline::RunMode::Research.wall_time_limit_s();
-
-    match cli.command {
-        Command::Analyze(args) => {
-            tracing::info!(
-                path = %args.path.display(),
-                start = ?args.start,
-                budget_s,
-                "analyze requested; estimator is not implemented yet"
-            );
-        }
-        Command::Sim(args) => {
-            tracing::info!(
-                scenario = %args.scenario.display(),
-                out = %args.out.display(),
-                "simulation requested; simulator is not implemented yet"
-            );
-        }
-        Command::Ingest(args) => {
-            tracing::info!(
-                source = %args.source,
-                out = %args.out.display(),
-                "ingest requested; archive client is not implemented yet"
-            );
-        }
-        Command::Eval(args) => {
-            tracing::info!(
-                manifest = %args.manifest.display(),
-                "evaluation requested; evaluator is not implemented yet"
-            );
-        }
+    let result = match cli.command {
+        Command::Analyze(args) => analyze_cmd::run(&args),
+        Command::Sim(args) => sim_cmd::run(&args),
+        Command::Ingest(args) => ingest_cmd::run(&args),
+        Command::Eval(args) => eval_cmd::run(&args),
+    };
+    if let Err(error) = result {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
     }
 }
 

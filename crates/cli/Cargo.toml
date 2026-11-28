@@ -7,10 +7,27 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+acoustics = { workspace = true }
+adsb = { workspace = true }
+anyhow = { workspace = true }
 clap = { workspace = true }
+core-types = { workspace = true }
+dsp = { workspace = true }
+events = { workspace = true }
+geodesy = { workspace = true }
 pipeline = { workspace = true }
+search = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sim = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[bin]]
+name = "doppler"
+path = "src/main.rs"
 
 [lints]
 workspace = true

@@ -70,6 +70,7 @@ fn pip_02_manifest_carries_every_sdd_9_4_field() {
     let outcome = pipeline::AnalyzeOutcome {
         detections: Vec::new(),
         events: Vec::new(),
+        refused_fits: 0,
         localize: None,
         stage_timings: vec![pipeline::StageTiming {
             stage: "ingest".to_owned(),
@@ -104,6 +105,7 @@ fn pip_02_manifest_hash_changes_with_inputs() {
     let outcome = pipeline::AnalyzeOutcome {
         detections: Vec::new(),
         events: Vec::new(),
+        refused_fits: 0,
         localize: None,
         stage_timings: Vec::new(),
         zmap: tiny_zmap(),

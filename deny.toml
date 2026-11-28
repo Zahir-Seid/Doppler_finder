@@ -3,7 +3,11 @@ targets = []
 
 [advisories]
 version = 2
-ignore = []
+# chrono is unmaintained (RUSTSEC-2026-0543) but has no safe upgrade and no
+# known vulnerability. It reaches us only through arrow/parquet 60, which the
+# track store needs for the SDD 9.2 schema; timestamps are parsed from our own
+# files, not from untrusted chrono input. Revisit when arrow drops chrono.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 version = 2

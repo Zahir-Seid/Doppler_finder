@@ -55,6 +55,7 @@ fn outcome(refined: bool) -> pipeline::AnalyzeOutcome {
     pipeline::AnalyzeOutcome {
         detections: Vec::new(),
         events: vec![event()],
+        refused_fits: 0,
         localize: Some(LocalizeOutcome {
             scored: Vec::new(),
             join_candidates: Vec::new(),

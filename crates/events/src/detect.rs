@@ -404,8 +404,19 @@ fn score_hypothesis(
     let mut approach_count = 0_usize;
     let mut recede_sum = 0.0_f64;
     let mut recede_count = 0_usize;
+    // Score only the event's audible window `±AUDIBLE_RANGE_SPAN·d/v`: outside
+    // it the pass is too faint to matter, and including the whole timeline
+    // would dilute late events' approach mean with unrelated silence.
+    let window_s = if hypothesis.speed_m_per_s > 0.0 {
+        AUDIBLE_RANGE_SPAN * hypothesis.closest_m / hypothesis.speed_m_per_s
+    } else {
+        0.0
+    };
     for (frame, &time_s) in map.frame_times_s().iter().enumerate() {
         let t_rel_s = time_s - hypothesis.heard_at.0;
+        if t_rel_s.abs() > window_s {
+            continue;
+        }
         let frequency_hz = hypothesis.observed_hz(t_rel_s, config.sound_speed_m_per_s)?;
         let bin = (frequency_hz / width_hz).round();
         if !bin.is_finite() || bin < 0.0 {
@@ -465,6 +476,19 @@ pub const PROVISIONAL_MAX_EVENTS: usize = 24;
 /// Z value written into suppressed cells. Finite so [`ZMap::from_parts`]
 /// accepts the masked map; far below any real score so no template survives.
 const SUPPRESSED_Z: f32 = -1.0e30;
+
+/// Minimum z value a cell must hold to be masked by [`suppress_curve`].
+/// Whitened noise sits near zero; real pass energy scores in the tens or
+/// hundreds, so this separates signal from the noise floor without touching
+/// quiet cells that other events may still use.
+const SUPPRESS_MIN_Z: f32 = 2.0;
+
+/// Audible-window half-width in units of `d / v`: the time the aircraft
+/// needs to cover four closest-approach distances. At four spans the slant
+/// range is about `sqrt(17)·d`, so the `1/r` gain is still around a quarter
+/// of its peak — beyond that the pass contributes little to a score and
+/// masking it would only endanger unrelated events.
+const AUDIBLE_RANGE_SPAN: f64 = 4.0;
 
 /// Settings for [`detect_events`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -545,6 +569,14 @@ pub fn detect_events(map: &ZMap, config: &DetectAllConfig) -> Result<Vec<Detecti
 }
 
 /// Fill the cells under `hypothesis`'s template curve with [`SUPPRESSED_Z`].
+///
+/// Only cells that currently hold signal ([`SUPPRESS_MIN_Z`] and above)
+/// inside the event's audible window are masked. The template is asymptotic,
+/// so its curve crosses the whole recording; masking every elevated cell
+/// under it would erase unrelated events that share the band at other times.
+/// The window `±MASK_RANGE_SPAN · d / v` covers the region where the pass is
+/// genuinely loud (gain `d / range` stays above roughly a quarter), which is
+/// where re-detection would come from.
 fn suppress_curve(
     values: &mut [f32],
     map: &ZMap,
@@ -554,10 +586,17 @@ fn suppress_curve(
 ) {
     let bins = map.bin_count();
     let width_hz = map.config().bin_width_hz();
+    let window_s = if hypothesis.speed_m_per_s > 0.0 {
+        AUDIBLE_RANGE_SPAN * hypothesis.closest_m / hypothesis.speed_m_per_s
+    } else {
+        0.0
+    };
     for (frame, &time_s) in map.frame_times_s().iter().enumerate() {
-        let Some(freq_hz) =
-            hypothesis.observed_hz(time_s - hypothesis.heard_at.0, sound_speed_m_per_s)
-        else {
+        let t_rel_s = time_s - hypothesis.heard_at.0;
+        if t_rel_s.abs() > window_s {
+            continue;
+        }
+        let Some(freq_hz) = hypothesis.observed_hz(t_rel_s, sound_speed_m_per_s) else {
             continue;
         };
         if !freq_hz.is_finite() || freq_hz <= 0.0 || width_hz <= 0.0 {
@@ -570,7 +609,9 @@ fn suppress_curve(
             .min(bins.saturating_sub(1));
         let start = frame.saturating_mul(bins);
         for bin in low..=high {
-            if let Some(slot) = start.checked_add(bin).and_then(|i| values.get_mut(i)) {
+            if let Some(slot) = start.checked_add(bin).and_then(|i| values.get_mut(i))
+                && *slot >= SUPPRESS_MIN_Z
+            {
                 *slot = SUPPRESSED_Z;
             }
         }

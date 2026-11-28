@@ -11,11 +11,11 @@ use std::time::Instant;
 
 use adsb::FlightTrack;
 use core_types::manifest::StageTiming;
-use core_types::{CancelReason, JobCtx, UtcMillis};
+use core_types::{AudioSeconds, CancelReason, Hertz, JobCtx, UtcMillis};
 use dsp::{FrontEndConfig, MediaDecoder, StftConfig, WhiteningConfig, spectrogram, whiten};
 use events::{
-    DetectAllConfig, DirectConfig, EventFit, QualityAssessment, QualityConfig, detect_events,
-    fit_event_direct,
+    DirectConfig, EventError, EventFit, EventHypothesis, QualityAssessment, QualityConfig,
+    fdop_detect, fit_event_direct,
 };
 use geodesy::GeoidModel;
 use search::{
@@ -32,7 +32,7 @@ use crate::progress::ProgressSink;
 use crate::stages::Stage;
 
 /// Everything the front-end and event stages need for one recording.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FrontEndSpec {
     /// Band-limit and decimation settings for the decoded audio.
     pub front_end: FrontEndConfig,
@@ -40,14 +40,12 @@ pub struct FrontEndSpec {
     pub stft: StftConfig,
     /// Whitening settings.
     pub whiten: WhiteningConfig,
-    /// Multi-event detection settings.
-    pub detect: DetectAllConfig,
+    /// Doppler template-bank detection settings.
+    pub detect: fdop_detect::DetectParams,
     /// Direct parametric fit settings.
     pub fit: DirectConfig,
     /// Quality gate settings.
     pub quality: QualityConfig,
-    /// Harmonics passed to the direct estimator.
-    pub harmonics: &'static [u32],
 }
 
 /// Everything the search stages need for one recording.
@@ -160,10 +158,15 @@ pub struct LocalizeOutcome {
 /// Everything one [`analyze`] call produced.
 #[derive(Debug)]
 pub struct AnalyzeOutcome {
-    /// Accepted detections, strongest first.
-    pub detections: Vec<events::Detection>,
+    /// Accepted detections, strongest first (harmonic family members
+    /// included; `harmonic_of` marks non-primary members).
+    pub detections: Vec<fdop_detect::Detection>,
     /// Fitted events with quality assessments.
     pub events: Vec<FittedEvent>,
+    /// Detections whose direct fit was refused: an unphysical seed, a curve
+    /// that leaves the map, or a singular Hessian. These are candidates the
+    /// event model could not measure, not run failures.
+    pub refused_fits: usize,
     /// Search outcome, or `None` when no event survived the quality gate.
     pub localize: Option<LocalizeOutcome>,
     /// Per-stage wall times for the run manifest.
@@ -227,11 +230,13 @@ pub fn analyze(
     let spectrogram =
         spectrogram(&samples, &spec.front_end.stft).map_err(|e| failed(Stage::Detect, e))?;
     let map = whiten(&spectrogram, &spec.front_end.whiten).map_err(|e| failed(Stage::Detect, e))?;
-    let detections =
-        detect_events(&map, &spec.front_end.detect).map_err(|e| failed(Stage::Detect, e))?;
-    if detections.len() >= spec.front_end.detect.max_events {
-        truncated = true;
-    }
+    let (detections, detect_cut) = fdop_detect::detect_audio(
+        &samples,
+        spec.front_end.front_end.output_rate_hz,
+        &spec.front_end.detect,
+    )
+    .map_err(|e| failed(Stage::Detect, e))?;
+    truncated |= detect_cut > 0;
     finish(&mut timings, Stage::Detect, stage_start);
     progress.progress(Stage::Detect, 1.0);
 
@@ -239,22 +244,18 @@ pub fn analyze(
     check(ctx)?;
     let stage_start = Instant::now();
     let mut fitted = Vec::with_capacity(detections.len());
+    let mut refused_fits = 0usize;
     for detection in &detections {
+        // Harmonic family members describe the same physical pass as their
+        // primary; fitting each would duplicate the event.
+        if detection.harmonic_of.is_some() {
+            continue;
+        }
         check(ctx)?;
-        let report = fit_event_direct(
-            &map,
-            core_types::EventId::new_v7(),
-            &detection.hypothesis,
-            spec.front_end.harmonics,
-            &spec.front_end.fit,
-        )
-        .map_err(|e| failed(Stage::Fit, e))?;
-        let assessment = events::assess(&map, &report, &spec.front_end.quality)
-            .map_err(|e| failed(Stage::Fit, e))?;
-        fitted.push(FittedEvent {
-            fit: report.fit,
-            assessment,
-        });
+        match fit_one(&map, detection, &spec.front_end)? {
+            Some(event) => fitted.push(event),
+            None => refused_fits += 1,
+        }
     }
     finish(&mut timings, Stage::Fit, stage_start);
     progress.progress(Stage::Fit, 1.0);
@@ -286,6 +287,7 @@ pub fn analyze(
     Ok(AnalyzeOutcome {
         detections,
         events: fitted,
+        refused_fits,
         localize,
         stage_timings: timings,
         zmap: map,
@@ -472,6 +474,43 @@ fn finish(timings: &mut Vec<StageTiming>, stage: Stage, started: Instant) {
         stage: stage.as_str().to_owned(),
         elapsed_s: started.elapsed().as_secs_f64(),
     });
+}
+
+/// Fit one family primary on the whitened map.
+///
+/// `None` means the event model refused this candidate: its seed is
+/// unphysical, the modelled curve leaves the map, or the Hessian is singular.
+/// Those are event-level refusals, not stage failures, so the caller keeps the
+/// other detections.
+fn fit_one(
+    map: &dsp::ZMap,
+    detection: &fdop_detect::Detection,
+    front_end: &FrontEndSpec,
+) -> Result<Option<FittedEvent>, PipelineError> {
+    let (fundamental_hz, harmonics) = fdop_detect::family_fit_seed(detection);
+    let hypothesis = EventHypothesis {
+        heard_at: AudioSeconds(detection.t0r),
+        fundamental_hz: Hertz(fundamental_hz),
+        speed_m_per_s: detection.v,
+        closest_m: detection.d,
+    };
+    let report = match fit_event_direct(
+        map,
+        core_types::EventId::new_v7(),
+        &hypothesis,
+        &harmonics,
+        &front_end.fit,
+    ) {
+        Ok(report) => report,
+        Err(EventError::NoHypothesis | EventError::SingularFit) => return Ok(None),
+        Err(e) => return Err(failed(Stage::Fit, e)),
+    };
+    let assessment =
+        events::assess(map, &report, &front_end.quality).map_err(|e| failed(Stage::Fit, e))?;
+    Ok(Some(FittedEvent {
+        fit: report.fit,
+        assessment,
+    }))
 }
 
 /// Wrap a stage error with its stage identity.

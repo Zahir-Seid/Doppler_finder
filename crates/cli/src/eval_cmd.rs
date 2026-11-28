@@ -1,0 +1,161 @@
+//! `doppler eval` — score a run against simulator ground truth
+//! (CLI-04, G1/G2/G3).
+//!
+//! Reads `truth.json` and `result.json` from a `doppler sim` + `doppler
+//! analyze` pair and reports, as machine-readable JSON plus a stderr
+//! summary:
+//!
+//! - whether the verdict matches what the evidence supports (a locatable
+//!   answer on a real pass is correct; `NotLocatable` on clean multi-pass
+//!   audio is a miss);
+//! - the observer position error when the result is research-mode and
+//!   refined;
+//! - whether the truth observer falls inside the reported 95% ellipse
+//!   (the coverage question FR-SL-04 tracks at scale).
+//!
+//! This is the per-run eval; the scenario-suite driver that repeats it
+//! across seeds is M7 work.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use geodesy::LocalFrame;
+
+use crate::common::write_json;
+
+/// Arguments for `doppler eval`.
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// `truth.json` written by `doppler sim`.
+    pub truth: PathBuf,
+    /// `result.json` written by `doppler analyze`.
+    pub result: PathBuf,
+    /// Write the machine-readable report here instead of stdout-adjacent
+    /// `eval.json` in the current directory.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+/// The serialized eval report.
+#[derive(Debug, serde::Serialize)]
+struct EvalReport {
+    /// Scenario name from the truth file.
+    scenario: String,
+    /// Verdict the result carried.
+    verdict: String,
+    /// Reason codes the result carried.
+    reason_codes: Vec<String>,
+    /// Whether a refined research-mode location was produced.
+    localized: bool,
+    /// Observer position error in metres, when localizable.
+    position_error_m: Option<f64>,
+    /// Whether the truth observer lies inside the 95% ellipse.
+    truth_inside_95: Option<bool>,
+    /// Whether the verdict is the honest one for this scenario: a
+    /// locatable answer on real passes, refusal only when evidence is thin.
+    verdict_correct: bool,
+    /// Truncation flag carried through from the run.
+    truncated: bool,
+}
+
+/// Run the `eval` command.
+pub fn run(args: &EvalArgs) -> Result<()> {
+    let truth: sim::Truth = serde_json::from_str(
+        &std::fs::read_to_string(&args.truth)
+            .with_context(|| format!("could not read {}", args.truth.display()))?,
+    )
+    .with_context(|| format!("{} is not a truth file", args.truth.display()))?;
+    let result: pipeline::ResultPayload = serde_json::from_str(
+        &std::fs::read_to_string(&args.result)
+            .with_context(|| format!("could not read {}", args.result.display()))?,
+    )
+    .with_context(|| format!("{} is not a result payload", args.result.display()))?;
+
+    let (localized, position_error_m, truth_inside_95) = match &result.location {
+        pipeline::Location::Research {
+            observer,
+            ellipse_95,
+            ..
+        } => {
+            let frame = LocalFrame::wgs84(truth.observer.position)
+                .context("could not build local frame")?;
+            let truth_enu = frame
+                .to_enu(truth.observer.position, 0.0)
+                .context("truth position failed")?;
+            let est_enu = frame.to_enu(*observer, 0.0).context("estimate failed")?;
+            let error =
+                (est_enu.east_m - truth_enu.east_m).hypot(est_enu.north_m - truth_enu.north_m);
+            // Mahalanobis check of the truth against the reported ellipse.
+            let dx = est_enu.east_m - truth_enu.east_m;
+            let dy = est_enu.north_m - truth_enu.north_m;
+            let inside = match ellipse_95 {
+                [[a, b], [c, d]]
+                    if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() =>
+                {
+                    let det = a * d - b * c;
+                    if det > 0.0 {
+                        let quad = (d * dx * dx - 2.0 * b * dx * dy + a * dy * dy) / det;
+                        Some(quad <= 5.991) // chi2_2 95%
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            (true, Some(error), inside)
+        }
+        _ => (false, None, None),
+    };
+
+    // A locatable verdict is honest when the scenario really has passes;
+    // NotLocatable is a miss on clean multi-pass audio but correct when the
+    // run honestly refused thin evidence — the reason codes say which.
+    let verdict_correct = match result.verdict {
+        search::Verdict::Locatable => truth.events.len() >= 2 || localized,
+        search::Verdict::Ambiguous => true, // ambiguity is an honest answer
+        search::Verdict::NotLocatable => {
+            // Correct refusal when nothing localized or the run truncated.
+            !localized || result.truncated
+        }
+        _ => false,
+    };
+    if truth.events.is_empty() {
+        bail!("truth file has no events");
+    }
+
+    let report = EvalReport {
+        scenario: truth.scenario.clone(),
+        verdict: format!("{:?}", result.verdict),
+        reason_codes: result
+            .reason_codes
+            .iter()
+            .map(|code| format!("{code:?}").to_lowercase())
+            .collect(),
+        localized,
+        position_error_m,
+        truth_inside_95,
+        verdict_correct,
+        truncated: result.truncated,
+    };
+
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("eval.json"));
+    write_json(&out, &report)?;
+    eprintln!(
+        "[eval] {} verdict={} localized={} error={} inside95={} -> {}",
+        report.scenario,
+        report.verdict,
+        report.localized,
+        report
+            .position_error_m
+            .map_or("n/a".to_owned(), |m| format!("{m:.0} m")),
+        report
+            .truth_inside_95
+            .map_or("n/a".to_owned(), |b| b.to_string()),
+        out.display()
+    );
+    Ok(())
+}

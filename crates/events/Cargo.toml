@@ -11,6 +11,7 @@ acoustics = { workspace = true }
 core-types = { workspace = true }
 dsp = { workspace = true }
 nalgebra = { workspace = true }
+realfft = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

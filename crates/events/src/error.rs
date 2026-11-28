@@ -87,4 +87,7 @@ pub enum EventError {
     /// A spectral-map failure while rebuilding a suppressed view.
     #[error("spectral map failure: {0}")]
     Dsp(#[from] dsp::DspError),
+    /// The detection front end failed on the decoded audio.
+    #[error("detection failed: {0}")]
+    Detection(String),
 }

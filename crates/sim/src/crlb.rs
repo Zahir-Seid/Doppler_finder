@@ -25,6 +25,7 @@
 use acoustics::{StraightPass, observed_frequency_hz};
 use core_types::{Hertz, Metres};
 use nalgebra::{SMatrix, SVector, SymmetricEigen, Vector2};
+use serde::Serialize;
 
 use crate::error::SimError;
 
@@ -40,7 +41,7 @@ const RELATIVE_STEP: f64 = 1e-6;
 const TIME_STEP_S: f64 = 1e-6;
 
 /// The acoustic geometry of one event, as an estimator parameterises it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct EventModel {
     /// Slant range at closest approach, metres; must be positive.
     pub closest_range_m: f64,
@@ -160,7 +161,7 @@ impl EventModel {
 }
 
 /// The frequency noise of one event and the span it was measured over.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ObservationWindow {
     /// Analysis window length, seconds.
     pub duration_s: f64,
@@ -200,7 +201,7 @@ impl ObservationWindow {
 }
 
 /// The lower bound on each event parameter.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct EventBound {
     /// Standard deviation of the emitted fundamental, hertz.
     pub sigma_fundamental_hz: f64,
@@ -255,7 +256,7 @@ pub fn event_bound(
 }
 
 /// One event's bound together with the direction of its track.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct EventTrack {
     /// The event's parameter bound.
     pub bound: EventBound,
@@ -266,7 +267,7 @@ pub struct EventTrack {
 }
 
 /// The position bound of one set of events.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CrlbReport {
     /// The per-event bounds that were combined.
     pub events: Vec<EventBound>,

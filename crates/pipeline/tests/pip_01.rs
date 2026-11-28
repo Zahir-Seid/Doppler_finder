@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use adsb::FlightTrack;
 use core_types::{Cancel, JobCtx, JobId, UtcMillis};
 use dsp::{DecodedAudio, DspError, MediaDecoder};
-use events::{DetectAllConfig, DirectConfig, QualityConfig};
+use events::{DirectConfig, QualityConfig};
 use geodesy::{ElevationModel, GeodesyError, GeoidModel};
 use pipeline::{
     AnalyzeSpec, FrontEndSpec, LocalizeSpec, PipelineConfig, PipelineError, ProgressSink, Stage,
@@ -107,19 +107,14 @@ fn spec<'a>(
             front_end: dsp::FrontEndConfig::for_input_rate(RATE_HZ),
             stft: dsp::StftConfig::survey(RATE_HZ).expect("survey geometry"),
             whiten: dsp::WhiteningConfig::default(),
-            detect: DetectAllConfig {
-                detector: events::DetectorConfig {
-                    speeds_m_per_s: events::GridRange::new(40.0, 100.0, 20.0),
-                    closest_m: events::GridRange::new(200.0, 1_200.0, 200.0),
-                    fundamental_hz: events::GridRange::new(60.0, 300.0, 60.0),
-                    ..events::DetectorConfig::default()
-                },
-                max_events: 4,
-                mask_half_width_bins: 4,
+            detect: events::fdop_detect::DetectParams {
+                v_grid: vec![40.0, 60.0, 80.0, 100.0],
+                d_grid: vec![200.0, 400.0, 800.0, 1_200.0],
+                max_detections: 4,
+                ..events::fdop_detect::DetectParams::default()
             },
             fit: DirectConfig::default(),
             quality: QualityConfig::default(),
-            harmonics: &[1, 2],
         },
         localize: LocalizeSpec {
             tracks,
