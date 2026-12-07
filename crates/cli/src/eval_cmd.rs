@@ -37,6 +37,14 @@ pub struct EvalArgs {
     pub out: Option<PathBuf>,
 }
 
+/// PROVISIONAL(G#): a `Locatable` verdict is only correct when the refined
+/// observer lands within this distance of truth. Kilometre-scale misses are
+/// wrong answers, not honest localizations — the κ ensemble showed biased
+/// fits returning self-consistent wrong positions by kilometres. The bound
+/// should tighten to the reported region radius once the contour region
+/// (proposal 0001) replaces the ellipse.
+const LOCATABLE_ERROR_GATE_M: f64 = 1_000.0;
+
 /// The serialized eval report.
 #[derive(Debug, serde::Serialize)]
 struct EvalReport {
@@ -57,7 +65,9 @@ struct EvalReport {
     /// This is the per-sample `d²` FR-SL-04's `fit_kappa` consumes.
     truth_mahalanobis_95: Option<f64>,
     /// Whether the verdict is the honest one for this scenario: a
-    /// locatable answer on real passes, refusal only when evidence is thin.
+    /// locatable answer on real passes *and* within
+    /// [`LOCATABLE_ERROR_GATE_M`] of truth when the error is measurable,
+    /// refusal only when evidence is thin.
     verdict_correct: bool,
     /// Truncation flag carried through from the run.
     truncated: bool,
@@ -113,11 +123,17 @@ pub fn run(args: &EvalArgs) -> Result<()> {
             _ => (false, None, None, None),
         };
 
-    // A locatable verdict is honest when the scenario really has passes;
-    // NotLocatable is a miss on clean multi-pass audio but correct when the
-    // run honestly refused thin evidence — the reason codes say which.
+    // A locatable verdict is honest when the scenario really has passes
+    // *and* — when a research-mode position exists to measure — the answer
+    // lands within the error gate. Public mode carries no position, so the
+    // gate cannot be checked and does not apply. NotLocatable is a miss on
+    // clean multi-pass audio but correct when the run honestly refused
+    // thin evidence — the reason codes say which.
     let verdict_correct = match result.verdict {
-        search::Verdict::Locatable => truth.events.len() >= 2 || localized,
+        search::Verdict::Locatable => {
+            (truth.events.len() >= 2 || localized)
+                && position_error_m.is_none_or(|error| error <= LOCATABLE_ERROR_GATE_M)
+        }
         search::Verdict::Ambiguous => true, // ambiguity is an honest answer
         search::Verdict::NotLocatable => {
             // Correct refusal when nothing localized or the run truncated.
