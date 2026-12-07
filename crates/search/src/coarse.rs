@@ -25,6 +25,17 @@ use crate::predict::{Prediction, predict};
 /// Gaussian (SDD 6.3 stage 1).
 pub const DEFAULT_GATE_SIGMA: f64 = 4.0;
 
+/// `PROVISIONAL(EVT-07)`: a cell whose centre fails the gate but lands
+/// within this multiple of `gate_sigma` (in σ units) is sampled at sub-cell
+/// offsets — the observer is somewhere inside the cell, and on fast passes
+/// the `(v, d)` prediction moves faster than the cell is wide, so the locus
+/// can cross a cell corner while the centre misses the gate by a few σ.
+const CELL_SAMPLE_SIGMA_FACTOR: f64 = 2.5;
+
+/// `PROVISIONAL(EVT-07)`: sub-cell sample offsets as a fraction of the cell
+/// size, applied as a 3×3 stencil (the centre is already evaluated).
+const CELL_SAMPLE_OFFSETS: [f64; 3] = [-1.0 / 3.0, 0.0, 1.0 / 3.0];
+
 /// Mean metres per degree of latitude, used to size grid cells.
 const METRES_PER_DEG_LAT: f64 = 111_320.0;
 
@@ -154,53 +165,72 @@ pub fn coarse_hypotheses(
     }
     budget.validate()?;
 
-    let mut hypotheses = Vec::new();
-    let gate_squared = env.gate_sigma * env.gate_sigma;
-    for (event_index, fit) in events.iter().enumerate() {
-        // A non-PD total covariance or bad heard-time variance fails
-        // identically at every cell; surface it once instead of silently
-        // emitting zero hypotheses for this event.
+    // Per-event checks are cell-independent; surface them once up front.
+    for fit in events {
         check_fit_covariance(fit, env.budget)?;
         recording_start_sigma(fit, env.adsb_timing_sigma_s)?;
-        for (track_index, track) in tracks.iter().enumerate() {
-            for observer in grid_cells(grid) {
-                let Ok(Some(prediction)) = predict(
-                    observer,
-                    track,
-                    env.terrain,
-                    env.geoid,
-                    env.ear_height_m,
-                    env.sound_speed_m_per_s,
-                ) else {
-                    continue;
-                };
-                let Ok(gaussian) = vd_gaussian(fit, &prediction, env.budget) else {
-                    continue;
-                };
-                let maha_squared = gaussian.mahalanobis_squared();
-                if !maha_squared.is_finite() {
-                    continue;
-                }
-                if maha_squared > gate_squared {
-                    continue;
-                }
-                // The Gaussian already validated finiteness of the fit's
-                // (v, d); the clock helpers validate the heard-time fields.
-                let Ok(implied_start_unix_s) = implied_recording_start(fit, &prediction) else {
-                    continue;
-                };
-                let Ok(clock_sigma_s) = recording_start_sigma(fit, env.adsb_timing_sigma_s) else {
-                    continue;
-                };
-                hypotheses.push(Hypothesis {
+    }
+
+    let cells = grid_cells(grid);
+    let gate_squared = env.gate_sigma * env.gate_sigma;
+    let sample_limit_squared = (env.gate_sigma * CELL_SAMPLE_SIGMA_FACTOR).powi(2);
+
+    let mut hypotheses = Vec::new();
+    // `predict` depends on `(observer, track)` only, so it runs once per
+    // position and is shared by every event — including the lazily computed
+    // sub-cell samples used when a cell centre lands inside the sampling
+    // margin but outside the gate.
+    for (track_index, track) in tracks.iter().enumerate() {
+        for observer in &cells {
+            let Ok(Some(center_prediction)) = predict(
+                *observer,
+                track,
+                env.terrain,
+                env.geoid,
+                env.ear_height_m,
+                env.sound_speed_m_per_s,
+            ) else {
+                continue;
+            };
+            let mut samples: Option<Vec<(LatLon, Prediction)>> = None;
+            for (event_index, fit) in events.iter().enumerate() {
+                if let Some(hypothesis) = gated_hypothesis(
                     event_index,
                     track_index,
-                    observer,
-                    prediction,
-                    implied_start_unix_s,
-                    clock_sigma_s,
-                    maha_distance: maha_squared.sqrt(),
-                });
+                    *observer,
+                    center_prediction,
+                    fit,
+                    env,
+                    gate_squared,
+                ) {
+                    hypotheses.push(hypothesis);
+                    continue;
+                }
+                let Some(center_maha) = vd_maha_squared(fit, &center_prediction, env) else {
+                    continue;
+                };
+                if center_maha > sample_limit_squared {
+                    continue;
+                }
+                if samples.is_none() {
+                    samples = Some(sample_predictions(*observer, track, grid.cell_size_m, env));
+                }
+                let Some(sample_list) = samples.as_ref() else {
+                    continue;
+                };
+                for (position, prediction) in sample_list {
+                    if let Some(hypothesis) = gated_hypothesis(
+                        event_index,
+                        track_index,
+                        *position,
+                        *prediction,
+                        fit,
+                        env,
+                        gate_squared,
+                    ) {
+                        hypotheses.push(hypothesis);
+                    }
+                }
             }
         }
     }
@@ -245,4 +275,79 @@ fn grid_cells(grid: &GridSpec) -> Vec<LatLon> {
         lat += lat_step;
     }
     cells
+}
+
+/// Evaluate the `(v, d)` gate for one `(fit, prediction)` pair at `observer`.
+///
+/// Returns a hypothesis when the residual lies inside the `gate_sigma`σ
+/// ellipsoid and the clock fields are usable, `None` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn gated_hypothesis(
+    event_index: usize,
+    track_index: usize,
+    observer: LatLon,
+    prediction: Prediction,
+    fit: &EventFit,
+    env: &CoarseEnv<'_>,
+    gate_squared: f64,
+) -> Option<Hypothesis> {
+    let gaussian = vd_gaussian(fit, &prediction, env.budget).ok()?;
+    let maha_squared = gaussian.mahalanobis_squared();
+    if !maha_squared.is_finite() || maha_squared > gate_squared {
+        return None;
+    }
+    let implied_start_unix_s = implied_recording_start(fit, &prediction).ok()?;
+    let clock_sigma_s = recording_start_sigma(fit, env.adsb_timing_sigma_s).ok()?;
+    Some(Hypothesis {
+        event_index,
+        track_index,
+        observer,
+        prediction,
+        implied_start_unix_s,
+        clock_sigma_s,
+        maha_distance: maha_squared.sqrt(),
+    })
+}
+
+/// Squared Mahalanobis distance of `(fit, prediction)` under the `(v, d)`
+/// Gaussian, or `None` when the Gaussian cannot be built.
+fn vd_maha_squared(fit: &EventFit, prediction: &Prediction, env: &CoarseEnv<'_>) -> Option<f64> {
+    let maha_squared = vd_gaussian(fit, prediction, env.budget)
+        .ok()?
+        .mahalanobis_squared();
+    maha_squared.is_finite().then_some(maha_squared)
+}
+
+/// Predictions at the `CELL_SAMPLE_OFFSETS` 3×3 stencil around `center`,
+/// skipping positions where the track cannot be predicted.
+fn sample_predictions(
+    center: LatLon,
+    track: &FlightTrack,
+    cell_size_m: f64,
+    env: &CoarseEnv<'_>,
+) -> Vec<(LatLon, Prediction)> {
+    let metres_per_deg_lon = METRES_PER_DEG_LAT * center.lat_deg.0.to_radians().cos().max(0.01);
+    let mut positions = Vec::with_capacity(CELL_SAMPLE_OFFSETS.len().pow(2) - 1);
+    for &lat_frac in &CELL_SAMPLE_OFFSETS {
+        for &lon_frac in &CELL_SAMPLE_OFFSETS {
+            if lat_frac == 0.0 && lon_frac == 0.0 {
+                continue;
+            }
+            let position = LatLon::new(
+                center.lat_deg.0 + lat_frac * cell_size_m / METRES_PER_DEG_LAT,
+                center.lon_deg.0 + lon_frac * cell_size_m / metres_per_deg_lon,
+            );
+            if let Ok(Some(prediction)) = predict(
+                position,
+                track,
+                env.terrain,
+                env.geoid,
+                env.ear_height_m,
+                env.sound_speed_m_per_s,
+            ) {
+                positions.push((position, prediction));
+            }
+        }
+    }
+    positions
 }

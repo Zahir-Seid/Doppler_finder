@@ -347,6 +347,83 @@ fn fr_dm_01_two_pass_recording_groups_harmonics_and_localizes() {
     );
 }
 
+const TWO_PASS_FAST_SCENARIO: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scenarios/two-pass-fast.json"
+);
+
+/// FR-SL-01: fast passes move the predicted `(v, d)` faster than a 1 km
+/// coarse cell is wide, so cell centres alone could never satisfy the gate.
+/// The cell-aware gate (sub-cell sampling on near misses) plus the
+/// clock-spread join must still localize on the default grid — this is the
+/// regression proof for EVT-07's match-stage fixes.
+#[test]
+fn fr_sl_01_two_pass_fast_localizes_on_the_default_grid() {
+    let sim = scratch_dir("frsl01-sim");
+    status_of(
+        &doppler()
+            .args([
+                "sim",
+                TWO_PASS_FAST_SCENARIO,
+                "--out",
+                str_path(&sim),
+                "--noise-snr-db",
+                "20",
+                "--feed-jitter-s",
+                "0.5",
+            ])
+            .output()
+            .expect("spawn doppler sim"),
+        "sim",
+    );
+    // `analyze_artifacts` uses the default 1 km grid — the resolution this
+    // fixture previously failed on.
+    let out = analyze_artifacts(&sim, "frsl01-analyze", "1764000000", true);
+
+    let result = read_json(&out.join("result.json"));
+    assert_eq!(result["verdict"].as_str(), Some("Locatable"));
+    assert_eq!(result["reason_codes"].as_array().expect("reasons").len(), 0);
+
+    // Both passes must be matched — a single-aircraft answer is a failure
+    // even when the observer lands nearby.
+    let callsigns: Vec<&str> = result["aircraft"]
+        .as_array()
+        .expect("aircraft")
+        .iter()
+        .filter_map(|aircraft| aircraft["callsign"].as_str())
+        .collect();
+    assert!(
+        callsigns.contains(&"P1") && callsigns.contains(&"P2"),
+        "expected both passes matched, got {callsigns:?}"
+    );
+
+    // The localized observer must be within 1 km of the simulated truth.
+    let truth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sim.join("truth.json")).expect("truth"))
+            .expect("truth parses");
+    let research = &result["location"]["research"]["observer"];
+    let (lat, lon) = (
+        research["lat_deg"].as_f64().expect("lat"),
+        research["lon_deg"].as_f64().expect("lon"),
+    );
+    let (tlat, tlon) = (
+        truth["observer"]["position"]["lat_deg"]
+            .as_f64()
+            .expect("truth lat"),
+        truth["observer"]["position"]["lon_deg"]
+            .as_f64()
+            .expect("truth lon"),
+    );
+    let dlat = (lat - tlat).to_radians();
+    let dlon = (lon - tlon).to_radians();
+    let mean_lat = (lat + tlat).to_radians() / 2.0;
+    let error_m = 6_371_000.0 * (dlat * dlat + (dlon * mean_lat.cos()).powi(2)).sqrt();
+    assert!(
+        error_m <= 1_000.0,
+        "observer error {error_m:.0} m exceeds 1 km"
+    );
+}
+
 #[test]
 fn cli_eval_reports_single_run_evidence() {
     let sim = sim_artifacts("eval");

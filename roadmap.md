@@ -438,9 +438,9 @@ never on `search` or `pipeline`.
   truth-inside-95%-ellipse check is
   deliberately absent: the provisional ellipse is overconfident on this
   fixture, which is the κ/coverage calibration gap under FR-SL-04/G2.
-  Known recall limitation: `scenarios/two-pass-fast.json` (fast passes,
-  `d/v ≈ 6 s`) returned `NoFlightMatch` at the default 1 km grid — see
-  EVT-07, now partially landed.
+  `scenarios/two-pass-fast.json` (fast passes,
+  `d/v ≈ 6 s`) previously returned `NoFlightMatch` at the default 1 km
+  grid — resolved under EVT-07 (see below).
 - **EVT-07** `[ ]` Ridge-tracing measurement stage (FR-DM-01, FR-DM-02).
   Partially landed. The template bank alone could not resolve the `(v, d)`
   degeneracy for short passes: on `scenarios/two-pass-fast.json` both
@@ -469,17 +469,23 @@ never on `search` or `pipeline`.
   slope feeds the Doppler speed.
   Result on `two-pass-fast.json`: traced fits land within ~1 % of truth
   (e.g. f0 = 120.0, v = 160.0, d = 894 vs truth 120/160/894); the run
-  returns `Locatable` (~250 m observer error) at a 100 m grid. The
-  default 1 km grid — and 250 m — still return `NoFlightMatch`: the
-  `(v, d)` match bands are narrower than the cell spacing, so too few
-  hypotheses survive the gate and no two events share a cell+clock bin.
-  The failure is a cell-footprint problem, not fit quality — the traced
-  parameters are already accurate. Remaining work: a cell-aware or
-  multi-resolution coarse stage (or a principled join-cell size) so the
-  default grid resolves these bands, plus reported-velocity preference in
-  the track interpolator (both reference repos prefer reported gs/track/vs
-  over position finite differences; OpenSky supplies them, the sim feed
-  does not yet).
+  returns `Locatable` (~185 m observer error, both aircraft matched) at
+  the **default 1 km grid**. Two match-stage fixes closed the
+  cell-footprint gap: `coarse_hypotheses` now evaluates `predict` once per
+  `(track, position)` instead of once per `(event, track, cell)`, and a
+  cell whose centre misses the `(v, d)` gate but lands within 2.5σ is
+  sampled on a 3×3 sub-cell stencil — the observer is somewhere inside the
+  cell, and on fast passes the prediction moves faster than the cell is
+  wide. `join_pairs` replaced fixed clock bins with per-cell sliding
+  windows spanning `clock_bin_s` from each window's first member: hard bin
+  edges were losing true pairs (the fixture's two events implied starts
+  3.1 s apart straddling a 4 s boundary), and per-event hypothesis clouds
+  could anchor a cluster window below the consistent pair. Regression
+  proof: `fr_sl_01_two_pass_fast_localizes_on_the_default_grid` in
+  `cli_smoke`. Remaining work: reported-velocity preference in the track
+  interpolator (both reference repos prefer reported gs/track/vs over
+  position finite differences; OpenSky supplies them, the sim feed does
+  not yet).
 
 **Exit:** a simulated pass is detected and fitted; recovered parameters agree
 with truth; covariance is sane against the CRLB; low-SNR events are down-weighted
