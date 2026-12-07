@@ -450,6 +450,41 @@ fn cli_eval_reports_single_run_evidence() {
     );
     assert!(json.get("verdict_correct").is_some(), "no verdict check");
     assert!(json.get("position_error_m").is_some(), "no error field");
+
+    // `--suite` aggregates run directories (truth.json + result.json pairs)
+    // into the G1/G2 tables.
+    let suite = scratch_dir("eval-suite");
+    let entry = suite.join("run-0");
+    std::fs::create_dir_all(&entry).expect("suite entry");
+    std::fs::copy(sim.join("truth.json"), entry.join("truth.json")).expect("copy truth");
+    std::fs::copy(analyze.join("result.json"), entry.join("result.json")).expect("copy result");
+    let suite_report = out.join("suite-eval.json");
+    status_of(
+        &doppler()
+            .args([
+                "eval",
+                "--suite",
+                str_path(&suite),
+                "--out",
+                str_path(&suite_report),
+            ])
+            .output()
+            .expect("spawn doppler eval --suite"),
+        "eval --suite",
+    );
+    let json = read_json(&suite_report);
+    assert_eq!(json["runs"].as_i64().expect("runs"), 1);
+    assert_eq!(
+        json["reports"]
+            .as_array()
+            .expect("reports")
+            .first()
+            .and_then(|report| report["scenario"].as_str()),
+        Some("example-single-pass")
+    );
+    assert!(json["verdicts"].is_object(), "no verdict histogram");
+    assert!(json.get("coverage_total").is_some(), "no G1 coverage");
+    assert!(json.get("error_median_m").is_some(), "no error stats");
 }
 
 #[test]

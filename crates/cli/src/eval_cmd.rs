@@ -28,9 +28,14 @@ use crate::common::write_json;
 #[derive(Debug, Args)]
 pub struct EvalArgs {
     /// `truth.json` written by `doppler sim`.
-    pub truth: PathBuf,
+    pub truth: Option<PathBuf>,
     /// `result.json` written by `doppler analyze`.
-    pub result: PathBuf,
+    pub result: Option<PathBuf>,
+    /// Evaluate every run directory under `DIR` instead of one pair: each
+    /// immediate subdirectory must contain `truth.json` and `result.json`.
+    /// Aggregates the G1/G2 tables across all runs.
+    #[arg(long, conflicts_with_all = ["truth", "result"])]
+    pub suite: Option<PathBuf>,
     /// Write the machine-readable report here instead of stdout-adjacent
     /// `eval.json` in the current directory.
     #[arg(long)]
@@ -75,16 +80,50 @@ struct EvalReport {
 
 /// Run the `eval` command.
 pub fn run(args: &EvalArgs) -> Result<()> {
+    if let Some(suite_dir) = &args.suite {
+        return run_suite(suite_dir, args.out.as_ref());
+    }
+    let (Some(truth_path), Some(result_path)) = (&args.truth, &args.result) else {
+        bail!("eval needs a truth/result pair or --suite DIR");
+    };
+    let report = evaluate_pair(truth_path, result_path)?;
+
+    let out = args
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("eval.json"));
+    write_json(&out, &report)?;
+    eprintln!(
+        "[eval] {} verdict={} localized={} error={} inside95={} -> {}",
+        report.scenario,
+        report.verdict,
+        report.localized,
+        report
+            .position_error_m
+            .map_or("n/a".to_owned(), |m| format!("{m:.0} m")),
+        report
+            .truth_inside_95
+            .map_or("n/a".to_owned(), |b| b.to_string()),
+        out.display()
+    );
+    Ok(())
+}
+
+/// Score one `truth.json`/`result.json` pair.
+fn evaluate_pair(
+    truth_path: &std::path::Path,
+    result_path: &std::path::Path,
+) -> Result<EvalReport> {
     let truth: sim::Truth = serde_json::from_str(
-        &std::fs::read_to_string(&args.truth)
-            .with_context(|| format!("could not read {}", args.truth.display()))?,
+        &std::fs::read_to_string(truth_path)
+            .with_context(|| format!("could not read {}", truth_path.display()))?,
     )
-    .with_context(|| format!("{} is not a truth file", args.truth.display()))?;
+    .with_context(|| format!("{} is not a truth file", truth_path.display()))?;
     let result: pipeline::ResultPayload = serde_json::from_str(
-        &std::fs::read_to_string(&args.result)
-            .with_context(|| format!("could not read {}", args.result.display()))?,
+        &std::fs::read_to_string(result_path)
+            .with_context(|| format!("could not read {}", result_path.display()))?,
     )
-    .with_context(|| format!("{} is not a result payload", args.result.display()))?;
+    .with_context(|| format!("{} is not a result payload", result_path.display()))?;
 
     let (localized, position_error_m, truth_inside_95, truth_mahalanobis_95) =
         match &result.location {
@@ -160,23 +199,113 @@ pub fn run(args: &EvalArgs) -> Result<()> {
         verdict_correct,
         truncated: result.truncated,
     };
+    Ok(report)
+}
 
-    let out = args
-        .out
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("eval.json"));
-    write_json(&out, &report)?;
+/// The G1/G2 aggregate over a suite of evaluated runs.
+#[derive(Debug, serde::Serialize)]
+struct SuiteReport {
+    /// Number of run directories evaluated.
+    runs: usize,
+    /// Per-run reports, in directory order.
+    reports: Vec<EvalReport>,
+    /// Verdict histogram (`Locatable`, `Ambiguous`, `NotLocatable`, ...).
+    verdicts: std::collections::BTreeMap<String, usize>,
+    /// Runs whose verdict matched the evidence.
+    verdict_correct: usize,
+    /// Runs that produced a refined research-mode location.
+    localized: usize,
+    /// G1 coverage: runs with a measurable `truth_inside_95`.
+    coverage_total: usize,
+    /// G1 coverage: runs whose truth fell inside the reported 95% region.
+    coverage_hits: usize,
+    /// Median observer error over localized runs, metres.
+    error_median_m: Option<f64>,
+    /// 90th-percentile observer error over localized runs, metres.
+    error_p90_m: Option<f64>,
+    /// Largest observer error over localized runs, metres.
+    error_max_m: Option<f64>,
+}
+
+/// Evaluate every `truth.json`/`result.json` pair under `suite_dir` and
+/// write the aggregate report (VAL-01/VAL-02 driver, G1/G2 tables).
+fn run_suite(suite_dir: &PathBuf, out: Option<&PathBuf>) -> Result<()> {
+    let mut reports = Vec::new();
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(suite_dir)
+        .with_context(|| format!("could not read suite dir {}", suite_dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let truth = entry.join("truth.json");
+        let result = entry.join("result.json");
+        if !truth.is_file() || !result.is_file() {
+            continue;
+        }
+        match evaluate_pair(&truth, &result) {
+            Ok(report) => reports.push(report),
+            Err(error) => eprintln!("[eval] skipping {}: {error:#}", entry.display()),
+        }
+    }
+    if reports.is_empty() {
+        bail!(
+            "no truth.json/result.json pairs found under {}",
+            suite_dir.display()
+        );
+    }
+
+    let mut verdicts = std::collections::BTreeMap::new();
+    let mut errors: Vec<f64> = Vec::new();
+    let (mut correct, mut localized, mut coverage_total, mut coverage_hits) = (0, 0, 0, 0);
+    for report in &reports {
+        *verdicts.entry(report.verdict.clone()).or_insert(0) += 1;
+        correct += usize::from(report.verdict_correct);
+        localized += usize::from(report.localized);
+        if let Some(inside) = report.truth_inside_95 {
+            coverage_total += 1;
+            coverage_hits += usize::from(inside);
+        }
+        if let Some(error) = report.position_error_m {
+            errors.push(error);
+        }
+    }
+    errors.sort_by(f64::total_cmp);
+    let percentile = |q: f64| {
+        if errors.is_empty() {
+            return None;
+        }
+        let index = ((errors.len() - 1) as f64 * q).round() as usize;
+        errors.get(index).copied()
+    };
+    let suite = SuiteReport {
+        runs: reports.len(),
+        reports,
+        verdicts,
+        verdict_correct: correct,
+        localized,
+        coverage_total,
+        coverage_hits,
+        error_median_m: percentile(0.5),
+        error_p90_m: percentile(0.9),
+        error_max_m: errors.last().copied(),
+    };
+
+    let out = out
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("suite-eval.json"));
+    write_json(&out, &suite)?;
     eprintln!(
-        "[eval] {} verdict={} localized={} error={} inside95={} -> {}",
-        report.scenario,
-        report.verdict,
-        report.localized,
-        report
-            .position_error_m
-            .map_or("n/a".to_owned(), |m| format!("{m:.0} m")),
-        report
-            .truth_inside_95
-            .map_or("n/a".to_owned(), |b| b.to_string()),
+        "[eval] suite runs={} correct={}/{} localized={} coverage={}/{} error_med={:?} p90={:?} max={:?} -> {}",
+        suite.runs,
+        suite.verdict_correct,
+        suite.runs,
+        suite.localized,
+        suite.coverage_hits,
+        suite.coverage_total,
+        suite.error_median_m.map(|m| format!("{m:.0} m")),
+        suite.error_p90_m.map(|m| format!("{m:.0} m")),
+        suite.error_max_m.map(|m| format!("{m:.0} m")),
         out.display()
     );
     Ok(())
