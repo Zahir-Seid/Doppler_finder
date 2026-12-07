@@ -11,8 +11,8 @@ use core_types::{AudioSeconds, EventId, Hertz, LatLon, Metres, UtcMillis};
 use events::EventFit;
 use geodesy::{ElevationModel, GeodesyError, GeoidModel};
 use search::{
-    ErrorBudget, JoinCandidate, LandPrior, NOMINAL_EAR_HEIGHT_M, RefineBounds, RefineEnv,
-    UniformPrior, best_assignment, predict, refine,
+    ContourParams, ErrorBudget, JoinCandidate, LandPrior, NOMINAL_EAR_HEIGHT_M, RefineBounds,
+    RefineEnv, UniformPrior, best_assignment, contour_region, predict, refine,
 };
 
 const BASE_MS: i64 = 1_762_473_600_000;
@@ -308,6 +308,63 @@ fn refine_rejects_invalid_bounds() {
     bad_bounds.max_east_m = -10.0;
     let env = env_for(&tracks, &budget, &UniformPrior, bad_bounds);
     assert!(refine(&candidate, &assignment, &hypotheses, &events, &env).is_err());
+}
+
+/// ADR 0001 honesty check: the measured contour around a converged refine
+/// must contain the truth offset — the region is a statement about where
+/// the objective stays high, not a Gaussian guess.
+#[test]
+fn contour_region_contains_the_truth_offset() {
+    let tracks = [eastbound_track(), northbound_track(), diagonal_track()];
+    let (hypotheses, events, candidate, _s_true) = seeded_candidate(&tracks);
+    let assignment = vec![0usize, 1usize, 2usize];
+    let budget = ErrorBudget::default();
+    let env = env_for(&tracks, &budget, &UniformPrior, bounds());
+    let solution =
+        refine(&candidate, &assignment, &hypotheses, &events, &env).expect("refinement succeeds");
+
+    let region = contour_region(
+        &solution,
+        &assignment,
+        &hypotheses,
+        &events,
+        &env,
+        &ContourParams::default(),
+        1.0,
+        None,
+    )
+    .expect("contour succeeds");
+
+    assert!(
+        !region.cells.is_empty(),
+        "empty region around a converged fit"
+    );
+    assert!(region.region_radius_m.is_finite() && region.region_radius_m >= 75.0);
+    assert!(region.area_radius_m > 0.0);
+    assert!(!region.lower_bound, "small synthetic region must close");
+
+    // The truth's (east, north) offset from the refined observer must fall
+    // inside one of the reported cell squares.
+    let frame = geodesy::LocalFrame::wgs84(solution.observer).expect("frame");
+    let truth_enu = frame
+        .to_enu(LatLon::new(TRUE_LAT, TRUE_LON), 0.0)
+        .expect("truth enu");
+    let half = region.step_m / 2.0;
+    let inside = region.cells.iter().any(|cell| {
+        let Some([e, n]) = cell.first_chunk::<2>().copied() else {
+            return false;
+        };
+        (truth_enu.east_m - e).abs() <= half && (truth_enu.north_m - n).abs() <= half
+    });
+    assert!(
+        inside,
+        "truth offset ({:.0}, {:.0}) m outside the reported region \
+         ({} cells, radius {:.0} m)",
+        truth_enu.east_m,
+        truth_enu.north_m,
+        region.cells.len(),
+        region.region_radius_m
+    );
 }
 
 #[test]

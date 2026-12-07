@@ -227,7 +227,8 @@ fn truncated_stage_caps_verdict_at_ambiguous() {
         independent_events: 3,
         known_time: false,
         silence_support: false,
-        ellipse_semi_major_95_m: 100.0,
+        region_area_radius_m: 100.0,
+        region_unbounded: false,
         truncated: true,
         veto: false,
     };

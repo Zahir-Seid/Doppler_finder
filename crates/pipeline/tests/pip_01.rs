@@ -158,6 +158,7 @@ fn spec<'a>(
             top_k: search::DEFAULT_TOP_K,
             verdict: VerdictThresholds::default(),
             calibration: Calibration::provisional(),
+            contour: search::ContourParams::default(),
         },
         config: PipelineConfig::default(),
     }

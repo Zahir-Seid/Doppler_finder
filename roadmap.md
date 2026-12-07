@@ -201,7 +201,7 @@ STO → RUN → API → WEB → G3/G4/G5/G6
 | M2 DSP front end | `dsp` | Simulated audio → whitened z-map and ridge |
 | M3 Event measurement | `events` | Detect and fit a simulated pass with covariance |
 | M4 ADS-B, terrain and atmosphere | `geodesy`, `adsb`, `acoustics` | Offline fixture ingest, cache, terrain, geoid and measured atmosphere |
-| M5 Search | `search` | Two-event point estimate, refusal, calibrated ellipse |
+| M5 Search | `search` | Two-event point estimate, refusal, measured confidence region |
 | M6 Pipeline and CLI | `pipeline`, `cli` | `sim`, `analyze`, `ingest`, `eval` work end to end |
 | M7 v0 gates | validation | G1 and G2 pass; v0 requirements closed |
 | M8 Store and runtime | `store`, `runtime` | Durable queue, leases, cancellation, retention |
@@ -434,10 +434,10 @@ never on `search` or `pipeline`.
   `analyze` groups two harmonic families and returns `Locatable`
   (observer error ~450 m); asserted by
   `fr_dm_01_two_pass_recording_groups_harmonics_and_localizes` in
-  `crates/cli/tests/cli_smoke.rs` (commit `0b8126d`). The
-  truth-inside-95%-ellipse check is
-  deliberately absent: the provisional ellipse is overconfident on this
-  fixture, which is the κ/coverage calibration gap under FR-SL-04/G2.
+  `crates/cli/tests/cli_smoke.rs` (commit `0b8126d`). Coverage is checked
+  by `doppler eval` (`truth_inside_region`); the first contour-region
+  ensemble run reports 2/2 hits where the retired ellipse reported 0/2 —
+  the κ/coverage calibration gap under FR-SL-04/G2 remains until VAL-01.
   `scenarios/two-pass-fast.json` (fast passes,
   `d/v ≈ 6 s`) previously returned `NoFlightMatch` at the default 1 km
   grid — resolved under EVT-07 (see below).
@@ -703,22 +703,21 @@ terrain and time.
   which is why real candidates carry several events.
 - **SRC-09** `[x]` Calibration factor (FR-SL-04, NFR-01).
   `search::calibration::Calibration` carries `κ` plus a version string and
-  produces the manifest `ModelVersions` record; `ellipse_covariance` scales
-  only the `(east, north)` block of the refined 3×3 covariance by `κ²`.
-  `fit_kappa` fits `κ` from simulator squared-Mahalanobis samples via
-  `κ² = Q_p(d²) / χ²₂(p)` (exact `χ²₂` quantile for the 2-D ellipse).
-  `PROVISIONAL_KAPPA = 1.0` until FR-SIM-02/04 produce real `d²` samples;
-  real-clip validation stays held out per T-6. Tests:
-  `crates/search/tests/src_09.rs`.
+  produces the manifest `ModelVersions` record. ADR 0001 changed `κ`'s
+  meaning: it now scales the *contour* threshold (`2Δ ≤ κ·χ²₂(0.95)`), not
+  a covariance ellipse — `fit_kappa` is retained for provenance but the
+  ellipse machinery is gone. `PROVISIONAL_KAPPA = 1.0` until the VAL-01
+  ensemble produces coverage samples; real-clip validation stays held out
+  per T-6. Tests: `crates/search/tests/src_09.rs`.
 - **SRC-10** `[x]` Verdicts and refusal (FR-SL-02, FR-OUT-01).
   `search::verdict::decide` applies the full SDD 6.5 table: veto and
   single-event-no-known-time refusals, the mass bar, then every locatable
   condition (≥2 independent events or one event + known time + silence,
-  95% semi-major ≤ 1 km via `ellipse_semi_major_95`, no truncation, no
+  bounded region with area-equivalent radius ≤ 1 km, no truncation, no
   significant rival cluster). Each failure adds a stable `ReasonCode`
   (snake_case for the result payload) and caps at `Ambiguous`; mirror
   pairs stay ambiguous through `rival_min`. `VerdictThresholds` gained
-  `rival_min` (0.05) and `max_semi_major_95_m` (1 km), all provisional.
+  `rival_min` (0.05) and `max_region_radius_m` (1 km), all provisional.
   Tests: `crates/search/tests/src_10.rs`.
 - **SRC-11** `[x]` Ranked alternatives (FR-SL-05).
   `search::posterior::ranked_alternatives` wraps each `CandidateCluster`
@@ -741,9 +740,22 @@ terrain and time.
   per-candidate assignment enumeration caps. `decide` already caps a
   truncated stage at `Ambiguous`. Tests: `crates/search/tests/src_12.rs`
   plus API migration in `src_05`–`src_07`.
+- **SRC-13** `[x]` Measured confidence region (FR-SL-03/04, ADR 0001).
+  `search::contour::contour_region` re-scores the same log-posterior
+  `refine` maximized on an adaptive `(east, north)` grid around the
+  optimum, profiling the recording start `s` per cell by a bounded 1-D
+  scan (the silence term is nonlinear in `s`, so no analytic profile).
+  The window doubles while the `2Δ ≤ κ·χ²₂(0.95)` contour touches its
+  edge, bounded by `ContourParams` (`PROVISIONAL(G1/G3)`). The region is
+  the inside nodes as `(east, north)` cell offsets plus
+  `region_radius_m` (farthest extent), `area_radius_m` (area-equivalent,
+  the verdict gate) and `lower_bound`/`truncated` flags. The refined
+  covariance stays on `RefinedSolution` for diagnostics only — the
+  payload carries a single uncertainty statement. Tests:
+  `crates/search/tests/src_08.rs` (`contour_region_contains_the_truth_offset`).
 
-**Exit:** two simulated events with a known time gap recover the observer within
-the predicted ellipse; a single event without a known time is refused; an exact
+**Exit:** two simulated events with a known time gap recover the observer inside
+the reported region; a single event without a known time is refused; an exact
 mirror pair is `Ambiguous`; 95% coverage is measured and calibrated.
 
 ### M6 — Pipeline and local CLI
@@ -778,9 +790,11 @@ needed by G1/G2.
   aircraft evidence (resolved from `LocalizeOutcome::matched_track_indices`,
   added in PIP-01), ranked alternatives with margins, truncation flag and
   figure links. `Location` is an enum — `Public` carries only a coarse
-  `PublicCell` plus mass, `Research` adds observer, calibrated ellipse and
+  `PublicCell`, the region radius and mass, `Research` adds observer,
+  contour `region_cells`/`region_step_m`/radii/`region_lower_bound` and
   implied start — so the public variant has no field that could leak exact
-  coordinates. Tests: `crates/pipeline/tests/pip_03.rs`.
+  coordinates. The refined covariance moved to a research-only
+  `diagnostics` block (ADR 0001). Tests: `crates/pipeline/tests/pip_03.rs`.
 - **PIP-04** `[x]` Public coarsening (FR-OUT-03, v1).
   `pipeline::public_cell` is the only constructor of public geometry: it
   snaps the observer onto an ENU cell grid anchored at the observer's
@@ -792,8 +806,9 @@ needed by G1/G2.
   `pipeline::figures::render_figures` writes `spectrogram.svg` (block-averaged
   whitened z-map, capped at 160x90 cells so long recordings stay bounded, with
   each retained event's fitted fundamental overlaid), `evidence.svg` (verdict,
-  reason codes, per-event quality) and `uncertainty.svg` (calibrated 95%
-  ellipse with semi-major label) when a refined solution exists. Figures are
+  reason codes, per-event quality) and `uncertainty.svg` (the measured
+  region cells with radius and area-radius labels) when a refined
+  solution and contour exist. Figures are
   off the compute path: the caller invokes them on the retained
   `AnalyzeOutcome`. Tests: `crates/pipeline/tests/pip_05.rs`.
 - **CLI-01** `[x]` `sim` command (FR-SIM-01, FR-SIM-03, FR-SIM-04).
@@ -818,9 +833,10 @@ needed by G1/G2.
   Test: `fr_da_01_ingest_fills_the_local_track_store`.
 - **CLI-04** `[~]` `eval` command (G1, G2, G3).
   Commits `048ae0f`, `1dd712a`. Single-run evaluation reads a
-  truth/result pair and reports verdict correctness (with the
-  `LOCATABLE_ERROR_GATE_M` magnitude gate), observer error and whether truth
-  lies in the reported 95% ellipse as JSON plus a stderr summary.
+  truth/result pair and reports verdict correctness (truth inside the
+  reported region *and* within `LOCATABLE_ERROR_GATE_M` when research-mode
+  position exists), observer error and region coverage as JSON plus a
+  stderr summary.
   `eval --suite DIR` aggregates every `truth.json`/`result.json` pair under a
   directory into the G1/G2 tables: verdict histogram, correctness and
   localization rates, 95%-region coverage counts, and median/p90/max observer

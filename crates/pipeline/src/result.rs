@@ -2,8 +2,9 @@
 //!
 //! The serialized shape is fixed here: the public variant physically cannot
 //! carry exact coordinates — there is no field for them — while the research
-//! variant adds observer position, the calibrated ellipse and the implied
-//! recording start (D-1).
+//! variant adds observer position, the measured confidence-region cells and
+//! the implied recording start (D-1, ADR 0001). The formal covariance is a
+//! diagnostic only; the contour cells are the single uncertainty statement.
 
 use core_types::LatLon;
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,9 @@ use crate::run::{AnalyzeOutcome, FittedEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
-    /// Public output: a coarse region cell and masses only (D-1).
+    /// Public output: a coarse region cell, radius and masses only (D-1).
     Public,
-    /// Research output: exact observer, ellipse and recording start.
+    /// Research output: exact observer, region cells and recording start.
     Research,
 }
 
@@ -81,26 +82,51 @@ pub struct PublicCell {
 pub enum Location {
     /// No locatable answer; `reason_codes` explains why.
     None,
-    /// Public mode: a coarse cell and the winning mass.
+    /// Public mode: a coarse cell, the region radius and the winning mass.
     Public {
         /// Coarse output cell.
         cell: PublicCell,
+        /// Farthest extent of the confidence region from the observer, metres.
+        /// `None` when no region could be measured.
+        region_radius_m: Option<f64>,
         /// Posterior mass of the winning cluster.
         posterior_mass: f64,
     },
-    /// Research mode: exact observer, calibrated ellipse, implied start.
+    /// Research mode: exact observer, measured region cells, implied start.
     Research {
-        /// Refined observer position.
+        /// Refined observer position; the region cells are offsets from it.
         observer: LatLon,
-        /// Calibrated 95% ellipse semi-axes `(east, north)` covariance.
-        ellipse_95: [[f64; 2]; 2],
-        /// 95% semi-major axis in metres.
-        semi_major_95_m: f64,
+        /// Grid nodes inside the `2Δ ≤ κ·χ²₂(0.95)` region, as
+        /// `(east_m, north_m)` offsets from `observer` on a `region_step_m`
+        /// square lattice.
+        region_cells: Vec<[f64; 2]>,
+        /// Region grid spacing in metres.
+        region_step_m: f64,
+        /// Farthest inside-node distance plus half a cell diagonal, metres.
+        region_radius_m: f64,
+        /// Area-equivalent radius `sqrt(area/π)`, metres — the extent the
+        /// verdict gates on.
+        region_area_radius_m: f64,
+        /// True when the region touched the search window edge: the reported
+        /// extents are lower bounds.
+        region_lower_bound: bool,
         /// Implied recording start, Unix seconds.
         recording_start_unix_s: f64,
         /// Posterior mass of the winning cluster.
         posterior_mass: f64,
     },
+}
+
+/// Diagnostic-only quantities carried with the result. Nothing here is
+/// authoritative for the reported region or the verdict — the contour cells
+/// in [`Location`] are the single uncertainty statement (ADR 0001).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Diagnostics {
+    /// Formal 3×3 Gauss–Newton covariance over `(east_m, north_m,
+    /// s_unix_s)` at the refined optimum. Diagnostic only; populated for
+    /// research-mode results only (D-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covariance: Option<[[f64; 3]; 3]>,
 }
 
 /// The serialized result payload (SDD 10.4).
@@ -124,6 +150,8 @@ pub struct ResultPayload {
     pub truncated: bool,
     /// Figure links or artifact names produced by the render stage.
     pub figures: Vec<String>,
+    /// Diagnostic-only quantities.
+    pub diagnostics: Diagnostics,
 }
 
 impl ResultPayload {
@@ -132,7 +160,7 @@ impl ResultPayload {
     /// `tracks` is the same slice the localize stage saw, so
     /// `matched_track_indices` resolve to aircraft evidence. `location` is
     /// supplied by the caller because public coarsening (PIP-04) and the
-    /// calibrated ellipse are computed outside this type; the [`OutputMode`]
+    /// region cells are computed outside this type; the [`OutputMode`]
     /// the caller intends is implied by the [`Location`] variant chosen.
     #[must_use]
     pub fn build(
@@ -166,6 +194,17 @@ impl ResultPayload {
                 Vec::new(),
             ),
         };
+        // The covariance is research-mode disclosure (D-1): public payloads
+        // carry no position-uncertainty shape at all.
+        let covariance = if matches!(location, Location::Research { .. }) {
+            outcome
+                .localize
+                .as_ref()
+                .and_then(|localize| localize.refined.as_ref())
+                .map(|refined| refined.covariance)
+        } else {
+            None
+        };
         Self {
             verdict,
             reason_codes,
@@ -180,6 +219,7 @@ impl ResultPayload {
             location,
             truncated,
             figures,
+            diagnostics: Diagnostics { covariance },
         }
     }
 

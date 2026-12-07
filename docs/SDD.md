@@ -194,17 +194,17 @@ $$
 
 Every stage has a work budget. A truncated stage sets a flag in the result and caps the verdict at Ambiguous.
 
-**6.4 Uncertainty and calibration** (FR-SL-03, 04). The covariance `Σ_x` is the inverse Hessian at the optimum (Laplace approximation); multiple clusters are reported separately with their posterior mass. A calibration factor `κ` scales the ellipse so empirical coverage on simulation and validation clips meets the nominal level. `κ` and the model version are stored with every result.
+**6.4 Uncertainty and calibration** (FR-SL-03, 04, ADR 0001). The reported confidence region is the measured `2Δ ≤ κ·χ²₂(0.95)` contour of the log-posterior on a grid around the refined optimum, with the recording start `s` profiled out per cell; the region ships as grid cells plus farthest and area-equivalent radii, and an edge-touching region is flagged as a lower bound. The covariance `Σ_x` (inverse Hessian at the optimum, Laplace approximation) is retained as a diagnostic only — it is not a second uncertainty statement. Multiple clusters are reported separately with their posterior mass. A calibration factor `κ` scales the contour threshold so empirical coverage on simulation and validation clips meets the nominal level. `κ` and the model version are stored with every result.
 
 **6.5 Verdicts** (FR-SL-02, FR-OUT-01). Thresholds are provisional until v0.
 
 | Verdict | Conditions |
 | --- | --- |
-| Locatable | Top cluster holds posterior mass in \[0.9, 1\]; at least two independent events, or one event with a known time plus silence support; 95% ellipse semi-major axis at most 1 km; no truncation; no veto |
+| Locatable | Top cluster holds posterior mass in \[0.9, 1\]; at least two independent events, or one event with a known time plus silence support; area-equivalent region radius at most 1 km and the region bounded; no truncation; no veto |
 | Ambiguous | Top cluster holds posterior mass in \[0.5, 0.9), several clusters, a truncated search, or a known-time single event that fixes only a curve |
 | Not locatable | One event with no known time, no consistent flight match, or evidence below the Ambiguous bar. The result carries reason codes |
 
-**6.6 Output precision** (FR-OUT-03). Public mode converts the posterior into a region no finer than a configured cell (default 2 km) and reports the confidence level. Full coordinates and ellipse parameters are produced only in research mode and the CLI.
+**6.6 Output precision** (FR-OUT-03). Public mode converts the posterior into a region no finer than a configured cell (default 2 km) and reports the confidence level. Full coordinates and the region cells are produced only in research mode and the CLI; public mode reports the coarse cell and the region radius only.
 
 ## 7. Simulator and error budget
 
@@ -329,7 +329,7 @@ A derived `legs` table holds `leg_id`, `icao24`, time span, bounding box, point 
 
 **10.3 Errors.** One envelope: `{ "error": { "code", "message", "retry_after_s"? } }`. Stable codes: `rate_limited`, `media_too_large`, `media_too_long`, `unsupported_media`, `attestation_failed`, `region_unsupported`, `no_adsb_coverage`, `not_locatable`, `worker_lost`, `internal`. A result with verdict `not_locatable` is a successful job (`200`), not an error.
 
-**10.4 Result payload.** Verdict and reason codes; in public mode a region cell (default 2 km or larger), the posterior mass, and the quality of each detected event and matched aircraft; the run manifest hash; and figure links. Exact coordinates and the covariance ellipse appear only in a mode the operator enables (D-1).
+**10.4 Result payload.** Verdict and reason codes; in public mode a region cell (default 2 km or larger), the posterior mass, and the quality of each detected event and matched aircraft; the run manifest hash; and figure links. Exact coordinates, the confidence-region cells and the diagnostic covariance appear only in a mode the operator enables (D-1).
 
 ## 11. Concurrency and deployment
 

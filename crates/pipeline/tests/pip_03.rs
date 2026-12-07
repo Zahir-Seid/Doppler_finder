@@ -58,7 +58,7 @@ fn outcome_with_localize() -> pipeline::AnalyzeOutcome {
             clusters: Vec::new(),
             ranked: Vec::new(),
             refined: None,
-            ellipse_95: None,
+            contour: None,
             decision: VerdictDecision {
                 verdict: Verdict::Locatable,
                 reason_codes: vec![ReasonCode::TruncatedSearch],
@@ -107,6 +107,7 @@ fn pip_03_payload_carries_verdict_evidence_and_manifest_hash() {
                 lon_deg: 13.0,
                 size_m: 2_000.0,
             },
+            region_radius_m: Some(1_500.0),
             posterior_mass: 0.95,
         },
         vec!["spectrogram.svg".to_owned()],
@@ -127,8 +128,10 @@ fn pip_03_payload_carries_verdict_evidence_and_manifest_hash() {
     match payload.location {
         Location::Public {
             cell,
+            region_radius_m,
             posterior_mass,
         } => {
+            assert_eq!(region_radius_m, Some(1_500.0));
             assert_eq!(cell.size_m, 2_000.0);
             assert_eq!(posterior_mass, 0.95);
         }
@@ -149,6 +152,7 @@ fn pip_03_public_payload_json_has_no_exact_coordinate_fields() {
                 lon_deg: 13.0,
                 size_m: 2_000.0,
             },
+            region_radius_m: None,
             posterior_mass: 0.9,
         },
         Vec::new(),
@@ -158,6 +162,8 @@ fn pip_03_public_payload_json_has_no_exact_coordinate_fields() {
     for forbidden in [
         "\"observer\"",
         "\"ellipse_95\"",
+        "\"region_cells\"",
+        "\"covariance\"",
         "\"recording_start_unix_s\"",
     ] {
         assert!(
@@ -178,8 +184,11 @@ fn pip_03_research_payload_carries_exact_geometry() {
         "hash",
         Location::Research {
             observer: LatLon::new(52.0, 13.0),
-            ellipse_95: [[100.0, 0.0], [0.0, 50.0]],
-            semi_major_95_m: 100.0,
+            region_cells: vec![[0.0, 0.0], [50.0, 0.0]],
+            region_step_m: 50.0,
+            region_radius_m: 150.0,
+            region_area_radius_m: 80.0,
+            region_lower_bound: false,
             recording_start_unix_s: 1_700_000_000.0,
             posterior_mass: 0.9,
         },
@@ -188,11 +197,13 @@ fn pip_03_research_payload_carries_exact_geometry() {
     match payload.location {
         Location::Research {
             observer,
-            semi_major_95_m,
+            region_radius_m,
+            region_cells,
             ..
         } => {
             assert_eq!(observer.lat_deg.0, 52.0);
-            assert_eq!(semi_major_95_m, 100.0);
+            assert_eq!(region_radius_m, 150.0);
+            assert_eq!(region_cells.len(), 2);
         }
         other => panic!("expected research location, got {other:?}"),
     }

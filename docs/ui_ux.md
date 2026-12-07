@@ -21,7 +21,7 @@ accounts. The public result is deliberately coarse (decision D-1, FR-OUT-03).
 
 - **Locatable:** show the region cell, the confidence level, the matched flight
   summary, the per-event quality and the strongest rival. Never show the
-  precise ellipse or exact coordinates in public mode.
+  precise region cells or exact coordinates in public mode.
 - **Ambiguous:** show the ranked alternatives and the margin over the best
   rival. Explain which clue would separate them.
 - **Not locatable:** this is a successful result, not an error. State the

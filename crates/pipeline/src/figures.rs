@@ -4,8 +4,8 @@
 //! files into a caller-supplied directory and returns their names for the
 //! result payload's `figures` list. Three figures are produced when the data
 //! supports them: the whitened spectrogram with fitted fundamental curves,
-//! the calibrated 95% uncertainty ellipse, and an evidence panel with the
-//! verdict, reason codes, per-event quality and matched aircraft.
+//! the measured confidence-region cells (ADR 0001), and an evidence panel
+//! with the verdict, reason codes, per-event quality and matched aircraft.
 
 use std::path::Path;
 
@@ -26,8 +26,6 @@ const FIGURE_H: u32 = 540;
 const MAX_COLS: usize = 160;
 /// See [`MAX_COLS`].
 const MAX_ROWS: usize = 90;
-/// 95% two-dimensional Gaussian scaling factor, sqrt(chi2_2,0.95).
-const ELLIPSE_95: f64 = 2.447_746_8;
 /// Plot-area margin inside each figure, in pixels.
 const MARGIN: (i64, i64, i64, i64) = (40, 30, 900, 470);
 
@@ -57,7 +55,7 @@ pub fn render_figures(
     if outcome
         .localize
         .as_ref()
-        .is_some_and(|l| l.refined.is_some() && l.ellipse_95.is_some())
+        .is_some_and(|l| l.refined.is_some() && l.contour.is_some())
     {
         let uncertainty = dir.join("uncertainty.svg");
         draw_uncertainty(outcome, &uncertainty)?;
@@ -272,59 +270,70 @@ fn draw_curves(
     Ok(())
 }
 
-/// The calibrated 95% ellipse around the refined observer, drawn in its own
-/// East-North frame with the semi-major axis labelled.
+/// The measured confidence-region cells around the refined observer
+/// (ADR 0001), drawn in their own East-North frame. Each cell is a grid
+/// node inside the `2Δ ≤ κ·χ²₂(0.95)` contour; the label reports the
+/// farthest extent and whether it is a lower bound.
 fn draw_uncertainty(outcome: &AnalyzeOutcome, path: &Path) -> Result<(), PipelineError> {
     let Some(localize) = &outcome.localize else {
         return Ok(());
     };
-    let (Some(_refined), Some(ellipse)) = (&localize.refined, localize.ellipse_95) else {
+    let Some(region) = &localize.contour else {
         return Ok(());
     };
-    let (a, b, c) = (ellipse[0][0], ellipse[0][1], ellipse[1][1]);
-    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-        return Err(render_error("non-finite ellipse"));
+    if region.cells.is_empty() {
+        return Ok(());
     }
-    let tr = a + c;
-    let det = a * c - b * b;
-    let disc = (tr * tr - 4.0 * det).max(0.0).sqrt();
-    let lambda_max = f64::midpoint(tr, disc).max(0.0);
-    let lambda_min = f64::midpoint(tr, -disc).max(0.0);
-    let semi_major = ELLIPSE_95 * lambda_max.sqrt();
 
     let backend = canvas(path, (FIGURE_W, FIGURE_H))?;
-    // Scale the ellipse to fit with margin.
-    let scale = (200.0 / semi_major.max(1.0)).min(1.0);
+    // Fit the window (half-width reached) into the figure with margin.
+    let extent = region.half_m.max(region.region_radius_m).max(1.0);
+    let scale = (200.0 / extent).min(1.0);
     let cx = px(i64::from(FIGURE_W) / 2);
     let cy = px(i64::from(FIGURE_H) / 2);
-    let s1 = ELLIPSE_95 * lambda_max.sqrt() * scale;
-    let s2 = ELLIPSE_95 * lambda_min.sqrt() * scale;
-    let angle = 0.5 * (2.0 * b).atan2(a - c);
-    let (sin_a, cos_a) = angle.sin_cos();
 
-    let mut points: Vec<(i32, i32)> = Vec::with_capacity(65);
-    for step in 0..=64_i64 {
-        let theta = step as f64 / 64.0 * std::f64::consts::TAU;
-        let (sin_t, cos_t) = theta.sin_cos();
-        let ex = cos_t * s1;
-        let ny = sin_t * s2;
-        let east = cos_a * ex - sin_a * ny;
-        let north = sin_a * ex + cos_a * ny;
-        points.push((
-            px(i64::from(cx) + east.round() as i64),
-            px(i64::from(cy) - north.round() as i64),
-        ));
+    // Region cells as small squares.
+    for cell in &region.cells {
+        let Some([east, north]) = cell.first_chunk::<2>().copied() else {
+            continue;
+        };
+        if !east.is_finite() || !north.is_finite() {
+            return Err(render_error("non-finite contour cell"));
+        }
+        let x = px(i64::from(cx) + (east * scale).round() as i64);
+        let y = px(i64::from(cy) - (north * scale).round() as i64);
+        backend
+            .draw(&Rectangle::new(
+                [(x - 2, y - 2), (x + 2, y + 2)],
+                BLUE.filled(),
+            ))
+            .map_err(|e| render_error(format!("cell: {e}")))?;
     }
     backend
-        .draw(&PathElement::new(points, BLUE))
-        .map_err(|e| render_error(format!("ellipse: {e}")))?;
-    backend
-        .draw(&Circle::new((cx, cy), 4, RED.filled()))
+        .draw(&Circle::new((cx, cy), 4_i32, RED.filled()))
         .map_err(|e| render_error(format!("centre: {e}")))?;
+    // The reported radius circle (farthest extent, floored).
+    let r = (region.region_radius_m * scale).round() as i32;
+    if r > 0 {
+        backend
+            .draw(&Circle::new((cx, cy), r, GREEN))
+            .map_err(|e| render_error(format!("radius: {e}")))?;
+    }
+    let bound = if region.lower_bound {
+        " (lower bound)"
+    } else {
+        ""
+    };
     backend
         .draw(&Text::new(
-            format!("95% semi-major {semi_major:.0} m"),
-            (px(i64::from(cx) - 120), 20),
+            format!(
+                "95% region: {} cells, radius {:.0} m, area-radius {:.0} m{}",
+                region.cells.len(),
+                region.region_radius_m,
+                region.area_radius_m,
+                bound
+            ),
+            (px(i64::from(cx) - 160), 20),
             ("sans-serif", 16).into_font(),
         ))
         .map_err(|e| render_error(format!("label: {e}")))?;

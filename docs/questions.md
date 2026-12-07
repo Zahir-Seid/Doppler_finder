@@ -56,7 +56,7 @@ holds implementation-level questions and cross-document risks.
 ## Q-5: Public wording versus the locatable threshold
 
 - **Status:** Open, product copy.
-- **Context:** A `Locatable` verdict requires a small covariance ellipse, while
+- **Context:** A `Locatable` verdict requires a small bounded confidence region, while
   public mode reports a cell of 2 km or coarser. The two are not contradictory
   but the copy must not imply metre-level public accuracy.
 - **Default:** Public copy says "region" and the stated confidence, never

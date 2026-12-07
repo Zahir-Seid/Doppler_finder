@@ -8,6 +8,7 @@ pub mod budget;
 pub mod calibration;
 pub mod clock;
 pub mod coarse;
+pub mod contour;
 pub mod error;
 pub mod estimate;
 pub mod join;
@@ -27,6 +28,7 @@ pub use clock::{
 pub use coarse::{
     CoarseEnv, CoarseOutcome, DEFAULT_GATE_SIGMA, GridSpec, Hypothesis, coarse_hypotheses,
 };
+pub use contour::{ContourParams, ContourRegion, contour_region};
 pub use error::SearchError;
 pub use estimate::LocalizationEstimate;
 pub use join::{JoinCandidate, JoinConfig, JoinOutcome, PROVISIONAL_CLOCK_BIN_S, join_pairs};
@@ -42,7 +44,4 @@ pub use silence::{
     DetectionModel, PROVISIONAL_HALF_RANGE_M, PROVISIONAL_UNKNOWN_PROP_PRIOR, PROVISIONAL_WIDTH_M,
     SilencePass, silence_log_likelihood,
 };
-pub use verdict::{
-    ReasonCode, Verdict, VerdictDecision, VerdictInput, VerdictThresholds, decide,
-    ellipse_semi_major_95,
-};
+pub use verdict::{ReasonCode, Verdict, VerdictDecision, VerdictInput, VerdictThresholds, decide};

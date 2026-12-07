@@ -10,8 +10,9 @@
 //!   audio is a miss);
 //! - the observer position error when the result is research-mode and
 //!   refined;
-//! - whether the truth observer falls inside the reported 95% ellipse
-//!   (the coverage question FR-SL-04 tracks at scale).
+//! - whether the truth observer falls inside the reported confidence
+//!   region (the coverage question FR-SL-04 tracks at scale; the region is
+//!   the measured contour of ADR 0001, not the retired κ ellipse).
 //!
 //! This is the per-run eval; the scenario-suite driver that repeats it
 //! across seeds is M7 work.
@@ -43,11 +44,10 @@ pub struct EvalArgs {
 }
 
 /// PROVISIONAL(G#): a `Locatable` verdict is only correct when the refined
-/// observer lands within this distance of truth. Kilometre-scale misses are
-/// wrong answers, not honest localizations — the κ ensemble showed biased
-/// fits returning self-consistent wrong positions by kilometres. The bound
-/// should tighten to the reported region radius once the contour region
-/// (proposal 0001) replaces the ellipse.
+/// observer lands within this distance of truth *and* the truth falls
+/// inside the reported region. Kilometre-scale misses are wrong answers,
+/// not honest localizations — the κ ensemble showed biased fits returning
+/// self-consistent wrong positions by kilometres.
 const LOCATABLE_ERROR_GATE_M: f64 = 1_000.0;
 
 /// The serialized eval report.
@@ -59,20 +59,18 @@ struct EvalReport {
     verdict: String,
     /// Reason codes the result carried.
     reason_codes: Vec<String>,
-    /// Whether a refined research-mode location was produced.
+    /// Whether a refined location was produced (research or public mode).
     localized: bool,
-    /// Observer position error in metres, when localizable.
+    /// Observer position error in metres, when research-mode location exists.
     position_error_m: Option<f64>,
-    /// Whether the truth observer lies inside the 95% ellipse.
-    truth_inside_95: Option<bool>,
-    /// Squared Mahalanobis distance of the truth under the reported
-    /// ellipse (`rᵀ·ellipse95⁻¹·r`); `≤ χ²₂(0.95) ≈ 5.991` means inside.
-    /// This is the per-sample `d²` FR-SL-04's `fit_kappa` consumes.
-    truth_mahalanobis_95: Option<f64>,
+    /// Whether the truth observer lies inside the reported confidence
+    /// region (contour cells in research mode, radius around the public
+    /// cell in public mode).
+    truth_inside_region: Option<bool>,
     /// Whether the verdict is the honest one for this scenario: a
-    /// locatable answer on real passes *and* within
-    /// [`LOCATABLE_ERROR_GATE_M`] of truth when the error is measurable,
-    /// refusal only when evidence is thin.
+    /// locatable answer on real passes *and* inside the reported region
+    /// within [`LOCATABLE_ERROR_GATE_M`] of truth when the error is
+    /// measurable, refusal only when evidence is thin.
     verdict_correct: bool,
     /// Truncation flag carried through from the run.
     truncated: bool,
@@ -94,7 +92,7 @@ pub fn run(args: &EvalArgs) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("eval.json"));
     write_json(&out, &report)?;
     eprintln!(
-        "[eval] {} verdict={} localized={} error={} inside95={} -> {}",
+        "[eval] {} verdict={} localized={} error={} inside_region={} -> {}",
         report.scenario,
         report.verdict,
         report.localized,
@@ -102,7 +100,7 @@ pub fn run(args: &EvalArgs) -> Result<()> {
             .position_error_m
             .map_or("n/a".to_owned(), |m| format!("{m:.0} m")),
         report
-            .truth_inside_95
+            .truth_inside_region
             .map_or("n/a".to_owned(), |b| b.to_string()),
         out.display()
     );
@@ -125,52 +123,65 @@ fn evaluate_pair(
     )
     .with_context(|| format!("{} is not a result payload", result_path.display()))?;
 
-    let (localized, position_error_m, truth_inside_95, truth_mahalanobis_95) =
-        match &result.location {
-            pipeline::Location::Research {
-                observer,
-                ellipse_95,
-                ..
-            } => {
-                let frame = LocalFrame::wgs84(truth.observer.position)
-                    .context("could not build local frame")?;
-                let truth_enu = frame
-                    .to_enu(truth.observer.position, 0.0)
-                    .context("truth position failed")?;
-                let est_enu = frame.to_enu(*observer, 0.0).context("estimate failed")?;
-                let error =
-                    (est_enu.east_m - truth_enu.east_m).hypot(est_enu.north_m - truth_enu.north_m);
-                // Mahalanobis check of the truth against the reported ellipse.
-                let dx = est_enu.east_m - truth_enu.east_m;
-                let dy = est_enu.north_m - truth_enu.north_m;
-                let (inside, mahalanobis) = match ellipse_95 {
-                    [[a, b], [c, d]]
-                        if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() =>
-                    {
-                        let det = a * d - b * c;
-                        if det > 0.0 {
-                            let quad = (d * dx * dx - 2.0 * b * dx * dy + a * dy * dy) / det;
-                            (Some(quad <= 5.991), Some(quad)) // chi2_2 95%
-                        } else {
-                            (None, None)
-                        }
-                    }
-                    _ => (None, None),
-                };
-                (true, Some(error), inside, mahalanobis)
-            }
-            _ => (false, None, None, None),
-        };
+    let (localized, position_error_m, truth_inside_region) = match &result.location {
+        pipeline::Location::Research {
+            observer,
+            region_cells,
+            region_step_m,
+            ..
+        } => {
+            // Cells are (east, north) offsets from the reported observer on
+            // a `region_step_m` lattice; the truth offset in the same frame
+            // must land inside one of the reported node squares.
+            let frame = LocalFrame::wgs84(*observer).context("could not build local frame")?;
+            let truth_enu = frame
+                .to_enu(truth.observer.position, 0.0)
+                .context("truth position failed")?;
+            let (dx, dy) = (truth_enu.east_m, truth_enu.north_m);
+            let error = dx.hypot(dy);
+            let half = *region_step_m / 2.0;
+            let inside = (!region_cells.is_empty() && *region_step_m > 0.0).then(|| {
+                region_cells.iter().any(|cell| {
+                    let Some([e, n]) = cell.first_chunk::<2>().copied() else {
+                        return false;
+                    };
+                    (dx - e).abs() <= half && (dy - n).abs() <= half
+                })
+            });
+            (true, Some(error), inside)
+        }
+        pipeline::Location::Public {
+            cell,
+            region_radius_m,
+            ..
+        } => {
+            // Public mode discloses only the coarse cell and the region
+            // radius: truth must lie within the radius plus the cell's own
+            // half-diagonal of the cell centre.
+            let centre = core_types::LatLon::new(cell.lat_deg, cell.lon_deg);
+            let frame = LocalFrame::wgs84(centre).context("could not build local frame")?;
+            let truth_enu = frame
+                .to_enu(truth.observer.position, 0.0)
+                .context("truth position failed")?;
+            let margin = cell.size_m * std::f64::consts::FRAC_1_SQRT_2;
+            let inside = region_radius_m
+                .map(|radius| truth_enu.east_m.hypot(truth_enu.north_m) <= radius + margin);
+            (true, None, inside)
+        }
+        pipeline::Location::None => (false, None, None),
+    };
 
     // A locatable verdict is honest when the scenario really has passes
-    // *and* — when a research-mode position exists to measure — the answer
-    // lands within the error gate. Public mode carries no position, so the
-    // gate cannot be checked and does not apply. NotLocatable is a miss on
-    // clean multi-pass audio but correct when the run honestly refused
+    // *and* — when a location exists to check — the truth falls inside the
+    // reported region and, in research mode, within the error gate. Public
+    // mode carries no exact position, so the error gate cannot be checked
+    // and the region test is the radius check above. NotLocatable is a miss
+    // on clean multi-pass audio but correct when the run honestly refused
     // thin evidence — the reason codes say which.
     let verdict_correct = match result.verdict {
         search::Verdict::Locatable => {
             (truth.events.len() >= 2 || localized)
+                && truth_inside_region == Some(true)
                 && position_error_m.is_none_or(|error| error <= LOCATABLE_ERROR_GATE_M)
         }
         search::Verdict::Ambiguous => true, // ambiguity is an honest answer
@@ -194,8 +205,7 @@ fn evaluate_pair(
             .collect(),
         localized,
         position_error_m,
-        truth_inside_95,
-        truth_mahalanobis_95,
+        truth_inside_region,
         verdict_correct,
         truncated: result.truncated,
     };
@@ -213,11 +223,11 @@ struct SuiteReport {
     verdicts: std::collections::BTreeMap<String, usize>,
     /// Runs whose verdict matched the evidence.
     verdict_correct: usize,
-    /// Runs that produced a refined research-mode location.
+    /// Runs that produced a refined location.
     localized: usize,
-    /// G1 coverage: runs with a measurable `truth_inside_95`.
+    /// G1 coverage: runs with a measurable `truth_inside_region`.
     coverage_total: usize,
-    /// G1 coverage: runs whose truth fell inside the reported 95% region.
+    /// G1 coverage: runs whose truth fell inside the reported region.
     coverage_hits: usize,
     /// Median observer error over localized runs, metres.
     error_median_m: Option<f64>,
@@ -262,7 +272,7 @@ fn run_suite(suite_dir: &PathBuf, out: Option<&PathBuf>) -> Result<()> {
         *verdicts.entry(report.verdict.clone()).or_insert(0) += 1;
         correct += usize::from(report.verdict_correct);
         localized += usize::from(report.localized);
-        if let Some(inside) = report.truth_inside_95 {
+        if let Some(inside) = report.truth_inside_region {
             coverage_total += 1;
             coverage_hits += usize::from(inside);
         }

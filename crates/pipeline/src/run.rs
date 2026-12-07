@@ -18,13 +18,13 @@ use events::{
     DirectConfig, EventError, EventFit, EventHypothesis, QualityAssessment, QualityConfig,
     fdop_detect, fdop_measure, fit_event_direct,
 };
-use geodesy::GeoidModel;
 use search::{
-    Calibration, CandidateCluster, CoarseEnv, ErrorBudget, GridSpec, JoinCandidate, JoinConfig,
-    LandPrior, PosteriorEnv, RankedAlternative, RefineBounds, RefineEnv, RefinedSolution,
-    ScoredCandidate, VerdictDecision, VerdictInput, VerdictThresholds, WorkBudget, best_assignment,
-    coarse_hypotheses, decide, ellipse_semi_major_95, ellipsoidal_track, join_pairs,
-    ranked_alternatives, refine, score_candidates, top_clusters,
+    Calibration, CandidateCluster, CoarseEnv, CoarseOutcome, ContourParams, ContourRegion,
+    ErrorBudget, GridSpec, JoinCandidate, JoinConfig, JoinOutcome, LandPrior, PosteriorEnv,
+    RankedAlternative, RefineBounds, RefineEnv, RefinedSolution, ScoredCandidate, ScoredOutcome,
+    VerdictDecision, VerdictInput, VerdictThresholds, WorkBudget, best_assignment,
+    coarse_hypotheses, contour_region, decide, ellipsoidal_track, join_pairs, ranked_alternatives,
+    refine, score_candidates, top_clusters,
 };
 
 use crate::budget::PipelineConfig;
@@ -76,6 +76,8 @@ pub struct LocalizeSpec<'a> {
     pub refine_bounds: RefineBounds,
     /// Work budgets for every enumeration stage.
     pub work: WorkBudget,
+    /// Contour-region grid and `s`-profile parameters (ADR 0001).
+    pub contour: ContourParams,
     /// Cluster radius for posterior summarization, metres.
     pub cluster_radius_m: f64,
     /// Maximum clusters reported.
@@ -148,9 +150,11 @@ pub struct LocalizeOutcome {
     pub ranked: Vec<RankedAlternative>,
     /// LM-refined winner, when a cluster existed to refine.
     pub refined: Option<RefinedSolution>,
-    /// Calibrated 95% `(east, north)` ellipse from the refined covariance;
-    /// `None` when nothing refined.
-    pub ellipse_95: Option<[[f64; 2]; 2]>,
+    /// Measured `Δ log-posterior` confidence region around the refined
+    /// winner (ADR 0001); `None` when nothing refined or the contour
+    /// failed. The refined covariance stays available on
+    /// [`RefinedSolution::covariance`] for diagnostics only.
+    pub contour: Option<ContourRegion>,
     /// SDD 6.5 verdict.
     pub decision: VerdictDecision,
     /// Indices into the caller's track slice for the aircraft in the winning
@@ -383,34 +387,93 @@ fn localize(events: &[EventFit], spec: &AnalyzeSpec<'_>) -> Result<LocalizeOutco
     )
     .map_err(|e| failed(Stage::Localize, e))?;
     let ranked = ranked_alternatives(&clusters);
+    conclude(
+        events,
+        spec,
+        &tracks,
+        &coarse,
+        &join,
+        &scored,
+        clusters,
+        ranked,
+        &posterior_env,
+    )
+}
+
+/// Refine the winning cluster, measure its confidence region and decide
+/// the verdict — the tail of [`localize`] once clusters exist (ADR 0001).
+#[allow(clippy::too_many_arguments)]
+fn conclude(
+    events: &[EventFit],
+    spec: &AnalyzeSpec<'_>,
+    tracks: &[FlightTrack],
+    coarse: &CoarseOutcome,
+    join: &JoinOutcome,
+    scored: &ScoredOutcome,
+    clusters: Vec<CandidateCluster>,
+    ranked: Vec<RankedAlternative>,
+    posterior_env: &PosteriorEnv<'_>,
+) -> Result<LocalizeOutcome, PipelineError> {
+    let l = &spec.localize;
+    // One refinement environment feeds both the LM polish and the contour
+    // region measured around it (ADR 0001).
+    let refine_env = RefineEnv {
+        tracks,
+        terrain: l.coarse_env.terrain,
+        geoid: l.coarse_env.geoid,
+        ear_height_m: l.coarse_env.ear_height_m,
+        sound_speed_m_per_s: l.coarse_env.sound_speed_m_per_s,
+        budget: l.error_budget,
+        adsb_timing_sigma_s: l.adsb_timing_sigma_s,
+        known_time: l.known_time,
+        prior: l.prior,
+        bounds: l.refine_bounds,
+    };
 
     // Refine the best member of the best cluster; remember how many distinct
-    // events its assignment covers and which tracks it matched.
-    let (refined, independent_events, matched_track_indices) = refine_winner(
+    // events its assignment covers, which tracks it matched, and the
+    // assignment itself — the contour scores the same fixed assignment.
+    let (refined, assignment, independent_events, matched_track_indices) = refine_winner(
         &clusters,
         &scored.candidates,
         &join.candidates,
         &coarse.hypotheses,
         events,
-        &posterior_env,
-        &tracks,
-        l,
-        geoid,
+        posterior_env,
+        &refine_env,
     );
+
+    // The measured contour replaces the κ ellipse as the reported region.
+    // A failed contour is uncertainty, not an error: the verdict sees an
+    // unbounded region and caps at Ambiguous.
+    let contour = match (&refined, &assignment) {
+        (Some(solution), Some(assign)) => contour_region(
+            solution,
+            assign,
+            &coarse.hypotheses,
+            events,
+            &refine_env,
+            &l.contour,
+            l.calibration.kappa,
+            None,
+        )
+        .ok(),
+        _ => None,
+    };
 
     let (top_mass, rival_mass) = match clusters.as_slice() {
         [] => (0.0, 0.0),
         [first] => (first.posterior_mass, 0.0),
         [first, second, ..] => (first.posterior_mass, second.posterior_mass),
     };
-    // The calibrated ellipse feeds both the verdict and the figures.
-    let ellipse_95 = refined
-        .as_ref()
-        .map(|solution| l.calibration.ellipse_covariance(&solution.covariance));
-    // Without a refined solution the ellipse is unbounded; `f64::MAX` stays
-    // finite for `decide` and always exceeds the semi-major cap.
-    let ellipse_m = ellipse_95.map_or(f64::MAX, |ellipse| ellipse_semi_major_95(&ellipse));
-    let truncated = coarse.truncated || join.truncated || scored.truncated;
+    let (region_area_radius_m, region_unbounded) = match &contour {
+        Some(region) => (region.area_radius_m, region.lower_bound || region.truncated),
+        None => (f64::MAX, true),
+    };
+    let truncated = coarse.truncated
+        || join.truncated
+        || scored.truncated
+        || contour.as_ref().is_some_and(|region| region.truncated);
     let decision = decide(
         &VerdictInput {
             top_mass,
@@ -418,7 +481,8 @@ fn localize(events: &[EventFit], spec: &AnalyzeSpec<'_>) -> Result<LocalizeOutco
             independent_events,
             known_time: l.known_time.is_some(),
             silence_support: false,
-            ellipse_semi_major_95_m: ellipse_m,
+            region_area_radius_m,
+            region_unbounded,
             truncated,
             veto: false,
         },
@@ -427,12 +491,12 @@ fn localize(events: &[EventFit], spec: &AnalyzeSpec<'_>) -> Result<LocalizeOutco
     .map_err(|e| failed(Stage::Localize, e))?;
 
     Ok(LocalizeOutcome {
-        scored: scored.candidates,
-        join_candidates: join.candidates,
+        scored: scored.candidates.clone(),
+        join_candidates: join.candidates.clone(),
         clusters,
         ranked,
         refined,
-        ellipse_95,
+        contour,
         decision,
         matched_track_indices,
         truncated,
@@ -441,11 +505,11 @@ fn localize(events: &[EventFit], spec: &AnalyzeSpec<'_>) -> Result<LocalizeOutco
 
 /// LM-refine the best member of the best cluster.
 ///
-/// Returns the refined solution, the number of distinct events its
-/// assignment covers and the sorted track indices it matched; empty results
-/// when there is nothing to refine or the assignment/refinement fails — a
-/// failed refinement is uncertainty, not an error, because the coarse answer
-/// still stands.
+/// Returns the refined solution, the winning assignment (kept for the
+/// contour region), the number of distinct events it covers and the sorted
+/// track indices it matched; empty results when there is nothing to refine
+/// or the assignment/refinement fails — a failed refinement is uncertainty,
+/// not an error, because the coarse answer still stands.
 #[allow(clippy::too_many_arguments)]
 fn refine_winner(
     clusters: &[CandidateCluster],
@@ -454,11 +518,14 @@ fn refine_winner(
     hypotheses: &[search::Hypothesis],
     events: &[EventFit],
     posterior_env: &PosteriorEnv<'_>,
-    tracks: &[FlightTrack],
-    l: &LocalizeSpec<'_>,
-    geoid: &dyn GeoidModel,
-) -> (Option<RefinedSolution>, usize, Vec<usize>) {
-    let empty = || (None, 0, Vec::new());
+    refine_env: &RefineEnv<'_>,
+) -> (
+    Option<RefinedSolution>,
+    Option<Vec<usize>>,
+    usize,
+    Vec<usize>,
+) {
+    let empty = || (None, None, 0, Vec::new());
     let Some(cluster) = clusters.first() else {
         return empty();
     };
@@ -482,23 +549,8 @@ fn refine_winner(
         .collect();
     matched.sort_unstable();
     matched.dedup();
-    let refine_env = RefineEnv {
-        tracks,
-        terrain: l.coarse_env.terrain,
-        geoid,
-        ear_height_m: l.coarse_env.ear_height_m,
-        sound_speed_m_per_s: l.coarse_env.sound_speed_m_per_s,
-        budget: l.error_budget,
-        adsb_timing_sigma_s: l.adsb_timing_sigma_s,
-        known_time: l.known_time,
-        prior: l.prior,
-        bounds: l.refine_bounds,
-    };
-    (
-        refine(candidate, &assignment, hypotheses, events, &refine_env).ok(),
-        covered,
-        matched,
-    )
+    let refined = refine(candidate, &assignment, hypotheses, events, refine_env).ok();
+    (refined, Some(assignment), covered, matched)
 }
 
 /// Cooperative-cancellation and deadline check at a stage boundary.

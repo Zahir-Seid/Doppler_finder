@@ -275,9 +275,8 @@ const TWO_PASS_SCENARIO: &str = concat!(
 
 /// FR-DM-01: a two-pass harmonic-rich recording must produce two harmonic
 /// families (not one event per tone) and localize the observer. This is the
-/// durable end-to-end proof for the fdop_detect port; the truth-inside-ellipse
-/// check is deliberately absent — that is the κ/coverage calibration gap
-/// tracked under FR-SL-04/G2.
+/// durable end-to-end proof for the fdop_detect port; coverage is checked by `doppler eval`
+/// (`truth_inside_region`), not in this test.
 #[test]
 fn fr_dm_01_two_pass_recording_groups_harmonics_and_localizes() {
     let sim = scratch_dir("frdm01-sim");

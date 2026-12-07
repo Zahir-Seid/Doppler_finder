@@ -51,18 +51,6 @@ fn fit_kappa_rejects_invalid_inputs() {
 }
 
 #[test]
-fn calibration_scales_only_the_position_block() {
-    let cal = Calibration::new(2.0, "test-v1").expect("valid calibration");
-    let cov = [[4.0, 1.0, 0.5], [1.0, 9.0, 0.25], [0.5, 0.25, 0.04]];
-    let ellipse = cal.ellipse_covariance(&cov);
-    // κ² = 4 scales the (e, n) block only; the s row/column is untouched.
-    assert_eq!(ellipse[0][0], 16.0);
-    assert_eq!(ellipse[0][1], 4.0);
-    assert_eq!(ellipse[1][0], 4.0);
-    assert_eq!(ellipse[1][1], 36.0);
-}
-
-#[test]
 fn calibration_rejects_nonpositive_kappa() {
     assert!(Calibration::new(0.0, "v").is_err());
     assert!(Calibration::new(-1.0, "v").is_err());
@@ -75,8 +63,6 @@ fn provisional_calibration_is_uncalibrated_and_versioned() {
     let cal = Calibration::provisional();
     assert_eq!(cal.kappa, PROVISIONAL_KAPPA);
     assert_eq!(cal.kappa, 1.0);
-    let cov = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    assert_eq!(cal.ellipse_covariance(&cov)[0][0], 1.0);
 
     let versions: ModelVersions = cal.model_versions("search-v0");
     assert_eq!(versions.model, "search-v0");

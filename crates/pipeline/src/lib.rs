@@ -24,8 +24,8 @@ pub use manifest::{
 };
 pub use progress::ProgressSink;
 pub use result::{
-    AircraftEvidence, AlternativeEvidence, EventEvidence, Location, OutputMode, PublicCell,
-    ResultPayload,
+    AircraftEvidence, AlternativeEvidence, Diagnostics, EventEvidence, Location, OutputMode,
+    PublicCell, ResultPayload,
 };
 pub use run::{
     AnalyzeOutcome, AnalyzeSpec, FittedEvent, FrontEndSpec, LocalizeOutcome, LocalizeSpec, analyze,

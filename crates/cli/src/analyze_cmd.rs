@@ -92,7 +92,7 @@ pub struct AnalyzeArgs {
 /// Result-mode choice on the command line.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ModeArg {
-    /// Exact observer, ellipse and recording start.
+    /// Exact observer, region cells and recording start.
     Research,
     /// Coarse public cell only.
     Public,
@@ -256,6 +256,7 @@ pub fn run(args: &AnalyzeArgs) -> Result<()> {
             top_k: search::DEFAULT_TOP_K,
             verdict: VerdictThresholds::default(),
             calibration: Calibration::provisional(),
+            contour: search::ContourParams::default(),
         },
         config: PipelineConfig {
             mode: RunMode::Research,
@@ -274,17 +275,24 @@ pub fn run(args: &AnalyzeArgs) -> Result<()> {
             Some(refined) if matches!(args.mode, ModeArg::Public) => Location::Public {
                 cell: public_cell(refined.observer, args.public_cell_m)
                     .context("could not coarsen observer")?,
+                region_radius_m: localize
+                    .contour
+                    .as_ref()
+                    .map(|region| region.region_radius_m),
                 posterior_mass: localize
                     .clusters
                     .first()
                     .map_or(0.0, |cluster| cluster.posterior_mass),
             },
             Some(refined) => {
-                let ellipse = localize.ellipse_95.unwrap_or([[0.0; 2]; 2]);
+                let region = localize.contour.as_ref();
                 Location::Research {
                     observer: refined.observer,
-                    ellipse_95: ellipse,
-                    semi_major_95_m: search::ellipse_semi_major_95(&ellipse),
+                    region_cells: region.map_or_else(Vec::new, |r| r.cells.clone()),
+                    region_step_m: region.map_or(0.0, |r| r.step_m),
+                    region_radius_m: region.map_or(f64::INFINITY, |r| r.region_radius_m),
+                    region_area_radius_m: region.map_or(f64::INFINITY, |r| r.area_radius_m),
+                    region_lower_bound: region.is_none_or(|r| r.lower_bound),
                     recording_start_unix_s: refined.s_unix_s,
                     posterior_mass: localize
                         .clusters

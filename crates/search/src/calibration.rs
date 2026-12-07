@@ -1,24 +1,21 @@
 //! SDD 6.4 and FR-SL-04/NFR-01: the calibration factor `κ`.
 //!
-//! The Laplace covariance from [`crate::refine`] is only as honest as the
-//! error budget behind it; `κ` rescales the reported position ellipse so
-//! empirical coverage on simulation (and later held-out real clips, G3/T-6)
-//! meets the nominal level. `κ` and the calibration version are stored
-//! with every result via [`ModelVersions`].
+//! ADR 0001 replaced the κ-scaled Laplace ellipse with the measured
+//! `Δ log-posterior` contour ([`crate::contour`]); `κ` keeps its name and
+//! manifest slot but now scales the contour threshold — the region is
+//! `2Δ ≤ κ·χ²₂(0.95)` — until ensemble coverage (G1) measures it.
+//! [`fit_kappa`] remains the ellipse-era fitting procedure kept for
+//! provenance and G3 real-clip work; the contour-κ fit is a separate
+//! coverage search to be added with the scenario matrix (VAL-04).
 //!
-//! [`fit_kappa`] is the fitting procedure: given per-sample squared
-//! Mahalanobis distances `d² = rᵀΣ⁻¹r` of the 2-D position ellipse,
-//! `κ² = Q(d², p) / χ²₂(p)` where `Q` is the empirical `p`-quantile and
-//! `χ²₂(p) = -2 ln(1 - p)` is the exact chi-square quantile for two degrees
-//! of freedom (the ellipse lives in the `(east, north)` plane). Until the
-//! simulator regression suite (FR-SIM-02/04) produces real `d²` samples,
-//! [`PROVISIONAL_KAPPA`] stays at the uncalibrated value 1.0.
+//! `κ` and the calibration version are stored with every result via
+//! [`ModelVersions`].
 
 use core_types::manifest::ModelVersions;
 
 use crate::error::SearchError;
 
-/// Uncalibrated `κ`: the Laplace ellipse is reported as-is.
+/// Uncalibrated `κ`: the contour threshold is unscaled (`κ = 1`).
 ///
 /// PROVISIONAL(SRC-09/T-6): replace with the value fitted on simulator
 /// samples once FR-SIM-02/04 land; real-clip validation stays held out.
@@ -27,11 +24,12 @@ pub const PROVISIONAL_KAPPA: f64 = 1.0;
 /// Calibration version tag stored beside `κ` in every result manifest.
 pub const PROVISIONAL_CALIBRATION_VERSION: &str = "src09-provisional-v1";
 
-/// The calibration state attached to a result: the ellipse scale `κ` and
-/// the version of the calibration procedure/model that produced it.
+/// The calibration state attached to a result: the contour-threshold
+/// scale `κ` and the version of the calibration procedure/model that
+/// produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Calibration {
-    /// Ellipse semi-axis scale; `κ = 1` reports the raw Laplace ellipse.
+    /// Contour threshold multiplier; `κ = 1` uses `2Δ ≤ χ²₂(0.95)`.
     /// Must be finite and positive.
     pub kappa: f64,
     /// Calibration procedure version, e.g. [`PROVISIONAL_CALIBRATION_VERSION`].
@@ -61,16 +59,6 @@ impl Calibration {
             kappa,
             version: version.into(),
         })
-    }
-
-    /// The `(east, north)` position block of a 3×3 `(e, n, s)` covariance,
-    /// scaled by `κ²` — the calibrated confidence ellipse (FR-SL-04).
-    pub fn ellipse_covariance(&self, covariance: &[[f64; 3]; 3]) -> [[f64; 2]; 2] {
-        let k2 = self.kappa * self.kappa;
-        [
-            [covariance[0][0] * k2, covariance[0][1] * k2],
-            [covariance[1][0] * k2, covariance[1][1] * k2],
-        ]
     }
 
     /// The manifest record carrying `κ` and this calibration version

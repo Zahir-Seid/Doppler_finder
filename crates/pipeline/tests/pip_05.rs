@@ -1,6 +1,6 @@
 //! PIP-05: report figures render off the compute path as SVG files — the
-//! spectrogram with fitted curves, the evidence panel, and the calibrated
-//! uncertainty ellipse when a refined solution exists.
+//! spectrogram with fitted curves, the evidence panel, and the measured
+//! confidence-region cells when a refined solution exists.
 
 #![allow(clippy::expect_used)]
 
@@ -69,7 +69,16 @@ fn outcome(refined: bool) -> pipeline::AnalyzeOutcome {
                 iterations: 3,
                 converged: true,
             }),
-            ellipse_95: refined.then_some([[100.0, 0.0], [0.0, 50.0]]),
+            contour: refined.then(|| search::ContourRegion {
+                cells: vec![[0.0, 0.0], [50.0, 0.0], [0.0, 50.0]],
+                region_radius_m: 120.0,
+                area_radius_m: 60.0,
+                lower_bound: false,
+                truncated: false,
+                step_m: 50.0,
+                half_m: 400.0,
+                evaluations: 289,
+            }),
             decision: VerdictDecision {
                 verdict: Verdict::Locatable,
                 reason_codes: Vec::new(),
@@ -103,15 +112,15 @@ fn pip_05_renders_spectrogram_and_evidence_without_refinement() {
 }
 
 #[test]
-fn pip_05_renders_uncertainty_ellipse_when_refined() {
-    let dir = scratch_dir("ellipse");
+fn pip_05_renders_uncertainty_region_when_refined() {
+    let dir = scratch_dir("region");
     let names = render_figures(&outcome(true), 343.0, &dir).expect("render");
     assert_eq!(
         names,
         vec!["spectrogram.svg", "uncertainty.svg", "evidence.svg"]
     );
     let svg = std::fs::read_to_string(dir.join("uncertainty.svg")).expect("uncertainty");
-    assert!(svg.contains("semi-major"));
+    assert!(svg.contains("95% region"));
 }
 
 #[test]

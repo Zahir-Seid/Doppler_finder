@@ -76,7 +76,7 @@ Priority: M = must, S = should, C = could. Phase: release in which it first ship
 | FR-DA-04 | Cache ingest products so reruns work offline | S | v0 |
 | FR-SL-01 | Score candidates with soft likelihoods (Doppler fit, inter-event time offset, silence), not hard filters | M | v0 |
 | FR-SL-02 | Refuse with "not locatable" for one event and no known time, or for inconsistent evidence | M | v0 |
-| FR-SL-03 | Refine to a continuous position with a 2-D covariance ellipse | M | v0 |
+| FR-SL-03 | Refine to a continuous position with a measured confidence region (ADR 0001) | M | v0 |
 | FR-SL-04 | Reported confidence regions meet the calibration gate (section 8) | M | v0 |
 | FR-SL-05 | Report ranked alternatives and the margin over the best rival | S | v0 |
 | FR-OUT-01 | Verdict is one of Locatable, Ambiguous, Not locatable, with the reason | M | v1 |
@@ -174,7 +174,7 @@ Links above come from search results and are to be re-checked before the thesis 
 
 | ID | Risk | Mitigation |
 | --- | --- | --- |
-| R1 | ADS-B timing error dominates accuracy | Error-budget study first; report honest ellipses |
+| R1 | ADS-B timing error dominates accuracy | Error-budget study first; report honest confidence regions |
 | R2 | Open archives sample too slowly | Measure in v0; document the limit in the thesis |
 | R3 | No ADS-B coverage near Addis | Check coverage early; US stays primary |
 | R4 | Demo misuse | Coarse output, attestation, limits, no retention |

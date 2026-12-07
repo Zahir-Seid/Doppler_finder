@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used)]
 
-use search::{ReasonCode, Verdict, VerdictInput, VerdictThresholds, decide, ellipse_semi_major_95};
+use search::{ReasonCode, Verdict, VerdictInput, VerdictThresholds, decide};
 
 fn input() -> VerdictInput {
     VerdictInput {
@@ -12,7 +12,8 @@ fn input() -> VerdictInput {
         independent_events: 2,
         known_time: false,
         silence_support: false,
-        ellipse_semi_major_95_m: 500.0,
+        region_area_radius_m: 500.0,
+        region_unbounded: false,
         truncated: false,
         veto: false,
     }
@@ -86,10 +87,10 @@ fn mid_mass_is_ambiguous() {
 fn each_locatable_condition_caps_at_ambiguous() {
     // Ellipse too large.
     let mut i = input();
-    i.ellipse_semi_major_95_m = 1_500.0;
+    i.region_area_radius_m = 1_500.0;
     let d = decide(&i, &thresholds()).expect("decide");
     assert_eq!(d.verdict, Verdict::Ambiguous);
-    assert_eq!(d.reason_codes, [ReasonCode::EllipseTooLarge]);
+    assert_eq!(d.reason_codes, [ReasonCode::RegionTooLarge]);
 
     // Truncated search.
     let mut i = input();
@@ -127,13 +128,13 @@ fn veto_is_not_locatable() {
 fn multiple_failures_collect_multiple_reasons() {
     let mut i = input();
     i.truncated = true;
-    i.ellipse_semi_major_95_m = 2_000.0;
+    i.region_area_radius_m = 2_000.0;
     i.rival_mass = 0.2;
     i.top_mass = 0.8;
     let d = decide(&i, &thresholds()).expect("decide");
     assert_eq!(d.verdict, Verdict::Ambiguous);
     assert!(d.reason_codes.contains(&ReasonCode::TruncatedSearch));
-    assert!(d.reason_codes.contains(&ReasonCode::EllipseTooLarge));
+    assert!(d.reason_codes.contains(&ReasonCode::RegionTooLarge));
     assert!(d.reason_codes.contains(&ReasonCode::MultipleClusters));
 }
 
@@ -149,17 +150,4 @@ fn decide_rejects_bad_thresholds_and_inputs() {
     assert!(decide(&i, &thresholds()).is_err());
     i.top_mass = 1.5;
     assert!(decide(&i, &thresholds()).is_err());
-}
-
-#[test]
-fn semi_major_axis_matches_hand_computed_value() {
-    // Isotropic ellipse: cov = σ²I → λmax = σ² → semi = σ·sqrt(χ²₂(0.95)).
-    let ellipse = [[100.0, 0.0], [0.0, 100.0]];
-    let semi = ellipse_semi_major_95(&ellipse);
-    let expected = 10.0 * (-2.0 * 0.05_f64.ln()).sqrt();
-    assert!((semi - expected).abs() < 1e-9);
-
-    // Degenerate input → INFINITY so the verdict cap triggers.
-    let bad = [[f64::NAN, 0.0], [0.0, 1.0]];
-    assert_eq!(ellipse_semi_major_95(&bad), f64::INFINITY);
 }

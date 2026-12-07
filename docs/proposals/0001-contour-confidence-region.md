@@ -1,6 +1,6 @@
 # 0001: Contour-based confidence region replaces the κ ellipse
 
-- **Status:** proposed
+- **Status:** accepted (owner sign-off 2026-12-07, with amendments below)
 - **Date:** 2026-12-07
 - **Affects:** SDD sections 6.4, 6.5, 10.4 and 13 (FR-SL-04, G2/G3);
   crates `search` (refine), `pipeline` (run), `cli` (analyze/eval/figures);
@@ -110,11 +110,44 @@ Replace the reported region with a measured contour of the actual objective:
 
 ## Decision
 
-Pending owner sign-off. Open questions for the owner:
+Accepted with amendments (owner, 2026-12-07):
 
-1. Remove the ellipse fields from `Location::Research` entirely, or keep
-   them as diagnostics alongside the contour?
-2. Is `region_radius_m` + `region_lower_bound` the right public shape, or
-   should the payload carry the contour polygon/cells themselves?
-3. Should `fit_kappa`/`Calibration` remain in the manifest as provenance
-   (recommended) or be removed once nothing consumes it?
+1. **Ellipse fields are removed** from `Location::Research`; the covariance
+   moves to a diagnostics block only. Two uncertainty statements let a
+   consumer pick the flattering one.
+2. **Payload shape:** research mode carries the contour cells (or polygon)
+   plus `region_radius_m` and `region_lower_bound`; public mode stays at
+   the ≥ 2 km coarse cell (D-1) and gets radius and cell only — an exact
+   contour polygon would leak more than the coarse cell does.
+3. **κ keeps its name but changes meaning:** it multiplies the contour
+   threshold — the region is `2Δ ≤ κ·5.99` — and is fitted on the
+   ensemble. `fit_kappa` and the manifest field stay. A scalar cannot
+   repair a rank-deficient covariance, but it can fix the scale of a
+   contour whose shape is already right; the ellipse rejection applies to
+   the ellipse, not to tempering the likelihood.
+4. **The silence term breaks the analytic profile over `s`.** Only the
+   Gaussian clock terms are linear in `s`; `log(1 − P_detect)` (SDD 6.2)
+   depends on `s` nonlinearly. Profile `s` with a small 1-D numeric search
+   per grid point, or the contour is wrong for exactly the
+   known-time-plus-silence cases that matter.
+5. **The window must adapt.** A fixed ±700 m window hits its edge on
+   elongated valleys and `region_lower_bound` fires constantly. Expand the
+   window or follow the valley, bounded by `WorkBudget`.
+6. **The contour is only as honest as the likelihood.** It reports the
+   extent of the objective, and our errors are bias-dominated. Include
+   `Σ_model` in the likelihood and let κ absorb the remainder; the
+   contour will not remove the bias.
+7. **`verdict_correct` is fixed:** a `Locatable` answer counts correct
+   only if the truth is inside the region *and* the error is under the
+   threshold — otherwise "Locatable but kilometres off" keeps passing.
+8. **Radius gating is stricter than ellipse gating.** The farthest contour
+   cell overstates an elongated region. Keep the cells and consider an
+   area-equivalent radius for the verdict; re-run the verdict thresholds
+   on the ensemble before trusting the 1 km rule.
+
+Sequencing (owner): build the VAL-01 matrix runner on the axes the
+simulator already supports *first* — the missing axes (wind, manoeuvre,
+RPM drift, terrain, temperature) are G2 work, but the matrix gives the
+contour something to calibrate against sooner. Fit κ on the ensemble
+after the contour exists; the "κ ≈ 40 from two samples" figure means
+nothing until the matrix exists.

@@ -2,8 +2,8 @@
 //!
 //! [`VerdictThresholds::classify`] handles the mass axis alone; [`decide`]
 //! applies the full SDD 6.5 table: evidence requirements (two independent
-//! events, or one event with known time *and* silence support), the 95%
-//! ellipse size cap, truncation and veto caps, and reason codes for every
+//! events, or one event with known time *and* silence support), the
+//! bounded-region size cap, truncation and veto caps, and reason codes for every
 //! refusal. One event with no known time is always `NotLocatable`; mirror
 //! pairs stay `Ambiguous` because the rival cluster holds real mass.
 
@@ -41,8 +41,11 @@ pub enum ReasonCode {
     CurveOnly,
     /// Fewer than two independent events without the known-time/silence path.
     InsufficientEvents,
-    /// The 95% ellipse semi-major axis exceeds 1 km.
-    EllipseTooLarge,
+    /// The area-equivalent radius of the confidence region exceeds the cap.
+    RegionTooLarge,
+    /// The confidence region is a lower bound (contour touched the window
+    /// edge or could not be measured), so its size cannot be certified.
+    RegionUnbounded,
     /// A second cluster holds enough mass to keep the answer ambiguous.
     MultipleClusters,
     /// A work budget truncated a stage; the verdict is capped at Ambiguous.
@@ -73,8 +76,12 @@ pub struct VerdictInput {
     pub known_time: bool,
     /// The silence term actively supports this candidate.
     pub silence_support: bool,
-    /// 95% semi-major axis of the calibrated `(east, north)` ellipse, metres.
-    pub ellipse_semi_major_95_m: f64,
+    /// Area-equivalent radius of the measured confidence region, metres
+    /// (ADR 0001); `f64::MAX` when no region was measured.
+    pub region_area_radius_m: f64,
+    /// The region is a lower bound or was never measured, so its extent is
+    /// uncertified.
+    pub region_unbounded: bool,
     /// Any stage reported a work-budget truncation.
     pub truncated: bool,
     /// A veto rejected this candidate.
@@ -96,8 +103,10 @@ pub struct VerdictThresholds {
     pub ambiguous_min: f64,
     /// Minimum rival-cluster mass that counts as "several clusters".
     pub rival_min: f64,
-    /// Maximum allowed 95% ellipse semi-major axis, metres.
-    pub max_semi_major_95_m: f64,
+    /// Maximum allowed area-equivalent confidence-region radius, metres.
+    /// PROVISIONAL(G1): re-run on the scenario ensemble before trusting
+    /// the 1 km rule (ADR 0001).
+    pub max_region_radius_m: f64,
 }
 
 impl Default for VerdictThresholds {
@@ -106,7 +115,7 @@ impl Default for VerdictThresholds {
             locatable_min: 0.9,
             ambiguous_min: 0.5,
             rival_min: 0.05,
-            max_semi_major_95_m: 1_000.0,
+            max_region_radius_m: 1_000.0,
         }
     }
 }
@@ -118,7 +127,7 @@ impl VerdictThresholds {
             self.locatable_min,
             self.ambiguous_min,
             self.rival_min,
-            self.max_semi_major_95_m,
+            self.max_region_radius_m,
         ];
         if values.iter().any(|v| !v.is_finite()) {
             return Err(SearchError::NotFinite);
@@ -127,7 +136,7 @@ impl VerdictThresholds {
             || !(0.0..=1.0).contains(&self.locatable_min)
             || !(0.0..=1.0).contains(&self.rival_min)
             || self.ambiguous_min > self.locatable_min
-            || self.max_semi_major_95_m <= 0.0
+            || self.max_region_radius_m <= 0.0
         {
             return Err(SearchError::InvalidThresholds);
         }
@@ -148,26 +157,6 @@ impl VerdictThresholds {
     }
 }
 
-/// The 95% semi-major axis of a 2×2 `(east, north)` covariance ellipse, in
-/// metres: `sqrt(λ_max · χ²₂(0.95))` with `χ²₂(0.95) = -2 ln 0.05`.
-///
-/// Returns `f64::INFINITY` for a non-finite or non-positive-definite input.
-pub fn ellipse_semi_major_95(ellipse: &[[f64; 2]; 2]) -> f64 {
-    let [[e00, e01], [e10, e11]] = *ellipse;
-    if ![e00, e01, e10, e11].iter().all(|v| v.is_finite()) {
-        return f64::INFINITY;
-    }
-    let trace = e00 + e11;
-    let det = e00 * e11 - e01 * e10;
-    let discriminant = (trace * trace - 4.0 * det).max(0.0);
-    let lambda_max = f64::midpoint(trace, discriminant.sqrt());
-    if lambda_max <= 0.0 {
-        return 0.0;
-    }
-    // χ²₂(0.95) = -2 ln(0.05) ≈ 5.991464547107979.
-    (lambda_max * -2.0 * 0.05_f64.ln()).sqrt()
-}
-
 /// Apply the full SDD 6.5 verdict table.
 ///
 /// Order of evaluation:
@@ -180,7 +169,7 @@ pub fn ellipse_semi_major_95(ellipse: &[[f64; 2]; 2]) -> f64 {
 /// # Errors
 ///
 /// Returns [`SearchError::InvalidThresholds`] for bad thresholds and
-/// [`SearchError::NotFinite`] for non-finite input masses or ellipse size.
+/// [`SearchError::NotFinite`] for non-finite input masses or region size.
 pub fn decide(
     input: &VerdictInput,
     thresholds: &VerdictThresholds,
@@ -188,7 +177,7 @@ pub fn decide(
     thresholds.validate()?;
     if !input.top_mass.is_finite()
         || !input.rival_mass.is_finite()
-        || !input.ellipse_semi_major_95_m.is_finite()
+        || !input.region_area_radius_m.is_finite()
         || input.top_mass < 0.0
         || input.top_mass > 1.0
         || input.rival_mass < 0.0
@@ -239,8 +228,10 @@ pub fn decide(
             ReasonCode::InsufficientEvents
         });
     }
-    if input.ellipse_semi_major_95_m > thresholds.max_semi_major_95_m {
-        ambiguous_reasons.push(ReasonCode::EllipseTooLarge);
+    if input.region_unbounded {
+        ambiguous_reasons.push(ReasonCode::RegionUnbounded);
+    } else if input.region_area_radius_m > thresholds.max_region_radius_m {
+        ambiguous_reasons.push(ReasonCode::RegionTooLarge);
     }
     if input.rival_mass >= thresholds.rival_min {
         ambiguous_reasons.push(ReasonCode::MultipleClusters);
