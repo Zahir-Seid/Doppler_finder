@@ -817,11 +817,16 @@ needed by G1/G2.
   and tile, and writes `ingest-runs.json` with measured sampling statistics.
   Test: `fr_da_01_ingest_fills_the_local_track_store`.
 - **CLI-04** `[~]` `eval` command (G1, G2, G3).
-  Commit `048ae0f`. Single-run evaluation reads a
-  truth/result pair and reports verdict correctness, observer error and
-  whether truth lies in the reported 95% ellipse as JSON plus a stderr
-  summary. The scenario-suite driver that computes the G1/G2 aggregate tables
-  remains M7 work. Test: `cli_eval_reports_single_run_evidence`.
+  Commits `048ae0f`, `1dd712a`. Single-run evaluation reads a
+  truth/result pair and reports verdict correctness (with the
+  `LOCATABLE_ERROR_GATE_M` magnitude gate), observer error and whether truth
+  lies in the reported 95% ellipse as JSON plus a stderr summary.
+  `eval --suite DIR` aggregates every `truth.json`/`result.json` pair under a
+  directory into the G1/G2 tables: verdict histogram, correctness and
+  localization rates, 95%-region coverage counts, and median/p90/max observer
+  error. What remains for M7 is the scenario matrix itself (VAL-01) and the
+  G2 variance-decomposition profile runs (VAL-03), not the aggregation.
+  Tests: `cli_eval_reports_single_run_evidence` (single-run + suite).
 - **CLI-05** `[x]` Progress, cancellation and offline mode (NFR-02, NFR-04).
   Commit `048ae0f`. Ctrl-C cancels through the
   shared `Cancel` flag; stage progress and summaries go to stderr;
