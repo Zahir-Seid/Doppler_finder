@@ -156,6 +156,13 @@ impl TrackInterpolator {
     /// cubic's derivative: report-time jitter makes neighbouring knots'
     /// stamped intervals disagree with the true elapsed time, and the
     /// Hermite derivative amplifies that into tens of m/s of phantom speed.
+    ///
+    /// When the window carries enough reported `gs`/`track` pairs whose
+    /// median agrees with the slope, the reported horizontal velocity wins:
+    /// it is the aircraft's own velocity solution and carries none of the
+    /// position-jitter noise. A disagreeing report is treated as corrupt
+    /// and the slope is kept — the same prefer-when-consistent rule both
+    /// reference implementations use.
     pub(crate) fn velocity_at(&self, unix_time_s: f64) -> Option<Enu> {
         if !unix_time_s.is_finite() || self.knots.len() < 2 {
             return None;
@@ -171,7 +178,52 @@ impl TrackInterpolator {
             .min(self.knots.len() - 1);
         let lo = centre.saturating_sub(SLOPE_HALF_WINDOW);
         let hi = (centre + SLOPE_HALF_WINDOW + 1).min(self.knots.len());
-        linear_slope(self.knots.get(lo..hi)?).ok()
+        let slope = linear_slope(self.knots.get(lo..hi)?).ok()?;
+        if let Some(reported) = self.reported_velocity_in(lo, hi) {
+            let disagreement =
+                (reported.east_m - slope.east_m).hypot(reported.north_m - slope.north_m);
+            if disagreement <= REPORTED_VELOCITY_TOLERANCE_MPS {
+                return Some(Enu {
+                    east_m: reported.east_m,
+                    north_m: reported.north_m,
+                    up_m: slope.up_m,
+                });
+            }
+        }
+        Some(slope)
+    }
+
+    /// Median reported horizontal velocity over `samples[lo..hi]`, in ENU.
+    ///
+    /// Reported `track_deg` is clockwise from north, so the ENU components
+    /// are `gs·sin θ` east and `gs·cos θ` north. Samples missing either
+    /// field are skipped; fewer than [`REPORTED_VELOCITY_MIN_REPORTS`]
+    /// reports yields `None`. The vertical component stays position-derived:
+    /// reported vertical rate mixes barometric and geometric datums.
+    fn reported_velocity_in(&self, lo: usize, hi: usize) -> Option<Enu> {
+        let mut east = Vec::new();
+        let mut north = Vec::new();
+        for sample in self.samples.get(lo..hi)? {
+            let (Some(gs), Some(track)) = (sample.ground_speed_m_per_s, sample.track_deg) else {
+                continue;
+            };
+            if !gs.is_finite() || !track.is_finite() {
+                continue;
+            }
+            let theta = track.to_radians();
+            east.push(gs * theta.sin());
+            north.push(gs * theta.cos());
+        }
+        if east.len() < REPORTED_VELOCITY_MIN_REPORTS {
+            return None;
+        }
+        east.sort_by(f64::total_cmp);
+        north.sort_by(f64::total_cmp);
+        Some(Enu {
+            east_m: median_sorted(&east),
+            north_m: median_sorted(&north),
+            up_m: 0.0,
+        })
     }
 
     /// Time span and interval list for closest-approach searches.
@@ -392,6 +444,30 @@ fn enu_scale(vector: Enu, factor: f64) -> Enu {
 /// report-time jitter, narrow enough to track real speed changes.
 const SLOPE_HALF_WINDOW: usize = 3;
 
+/// PROVISIONAL(T-4): minimum reported `gs`/`track` pairs inside the slope
+/// window before the reported velocity estimate is trusted at all. Three
+/// reports cannot be produced by a single fluke.
+const REPORTED_VELOCITY_MIN_REPORTS: usize = 3;
+
+/// PROVISIONAL(T-4): largest horizontal disagreement, m/s, tolerated between
+/// the reported velocity and the position-derived slope. Above this the
+/// report is treated as corrupt (bad track angle, stale position pair) and
+/// the slope wins. Real Mode-S velocity errors are a few m/s; position
+/// slopes after windowing carry a similar residual, so 15 m/s separates
+/// noise from contradiction.
+const REPORTED_VELOCITY_TOLERANCE_MPS: f64 = 15.0;
+
+/// Median of an already-sorted non-empty slice.
+fn median_sorted(sorted: &[f64]) -> f64 {
+    let mid = sorted.len() / 2;
+    let upper = sorted.get(mid).copied().unwrap_or(0.0);
+    if sorted.len() % 2 == 1 {
+        upper
+    } else {
+        f64::midpoint(sorted.get(mid - 1).copied().unwrap_or(0.0), upper)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +589,171 @@ mod tests {
             );
             assert!(velocity.north_m.abs() < 15.0);
         }
+    }
+
+    /// Track whose samples carry reported `gs`/`track`/`vs` alongside the
+    /// position tuple `(offset_ms, lat, lon, alt)`.
+    fn track_with_reports(samples: Vec<(i64, f64, f64, f64, f64, f64, f64)>) -> FlightTrack {
+        FlightTrack {
+            icao24: "a1b2c3".to_owned(),
+            callsign: None,
+            type_code: None,
+            source: TrackSourceKind::OpenSky,
+            samples: samples
+                .into_iter()
+                .map(|(offset_ms, lat, lon, alt, gs, track, vs)| TrackSample {
+                    utc: UtcMillis(BASE_MS + offset_ms),
+                    lat_deg: lat,
+                    lon_deg: lon,
+                    geometric_altitude_m: alt,
+                    barometric_altitude_m: None,
+                    ground_speed_m_per_s: Some(gs),
+                    track_deg: Some(track),
+                    vertical_rate_m_per_s: Some(vs),
+                    latency_s: None,
+                    flags: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn consistent_reported_velocity_is_preferred() {
+        // Eastbound leg at 120 m/s with jittered report times; the reported
+        // gs/track says 125 m/s east — inside the consistency tolerance, so
+        // the reported value must win over the noisier position slope.
+        let deg_per_s = 120.0 / (111_195.0 * 52.0_f64.to_radians().cos());
+        let jitter_ms = [0, 180, -150, 120, -200, 90, -120, 200, -80, 160, -190, 110];
+        let samples: Vec<(i64, f64, f64, f64, f64, f64, f64)> = (0..=60_i64)
+            .map(|i| {
+                let t = i as f64;
+                (
+                    (t * 1_000.0) as i64 + jitter_ms[(i as usize) % jitter_ms.len()],
+                    52.0,
+                    13.0 + deg_per_s * t,
+                    400.0,
+                    125.0,
+                    90.0,
+                    0.0,
+                )
+            })
+            .collect();
+        let interp = TrackInterpolator::new(&track_with_reports(samples)).expect("track");
+        let velocity = interp
+            .velocity_at(BASE_MS as f64 / 1_000.0 + 30.0)
+            .expect("velocity");
+        assert!(
+            (velocity.east_m - 125.0).abs() < 1.0,
+            "reported east velocity {}",
+            velocity.east_m
+        );
+        assert!(velocity.north_m.abs() < 1.0, "north {}", velocity.north_m);
+    }
+
+    #[test]
+    fn inconsistent_reported_velocity_loses_to_the_slope() {
+        // Same leg but the reports claim 200 m/s east — far outside the
+        // tolerance, so the position slope (~120 m/s) must be kept.
+        let deg_per_s = 120.0 / (111_195.0 * 52.0_f64.to_radians().cos());
+        let samples: Vec<(i64, f64, f64, f64, f64, f64, f64)> = (0..=30_i64)
+            .map(|i| {
+                let t = i as f64;
+                (
+                    (t * 1_000.0) as i64,
+                    52.0,
+                    13.0 + deg_per_s * t,
+                    400.0,
+                    200.0,
+                    90.0,
+                    0.0,
+                )
+            })
+            .collect();
+        let interp = TrackInterpolator::new(&track_with_reports(samples)).expect("track");
+        let velocity = interp
+            .velocity_at(BASE_MS as f64 / 1_000.0 + 15.0)
+            .expect("velocity");
+        assert!(
+            (velocity.east_m - 120.0).abs() < 15.0,
+            "slope east velocity {}",
+            velocity.east_m
+        );
+    }
+
+    #[test]
+    fn sparse_reports_fall_back_to_the_slope() {
+        // Only two samples in any slope window carry reports — below the
+        // minimum, so the position slope is used even though it agrees.
+        let deg_per_s = 120.0 / (111_195.0 * 52.0_f64.to_radians().cos());
+        let mut samples: Vec<(i64, f64, f64, f64, f64, f64, f64)> = (0..=30_i64)
+            .map(|i| {
+                let t = i as f64;
+                (
+                    (t * 1_000.0) as i64,
+                    52.0,
+                    13.0 + deg_per_s * t,
+                    400.0,
+                    f64::NAN, // marker: no report
+                    f64::NAN,
+                    f64::NAN,
+                )
+            })
+            .collect();
+        // Two reported samples near the query point (offsets avoid the
+        // integer-second base samples).
+        for (offset, lat, lon, alt, gs, trk, vs) in [
+            (
+                14_500,
+                52.0,
+                13.0 + deg_per_s * 14.5,
+                400.0,
+                125.0,
+                90.0,
+                0.0,
+            ),
+            (
+                15_500,
+                52.0,
+                13.0 + deg_per_s * 15.5,
+                400.0,
+                125.0,
+                90.0,
+                0.0,
+            ),
+        ] {
+            samples.push((offset, lat, lon, alt, gs, trk, vs));
+        }
+        samples.sort_by_key(|sample| sample.0);
+        let track = FlightTrack {
+            samples: samples
+                .into_iter()
+                .map(
+                    |(offset_ms, lat, lon, alt, gs, track_deg, vs)| TrackSample {
+                        utc: UtcMillis(BASE_MS + offset_ms),
+                        lat_deg: lat,
+                        lon_deg: lon,
+                        geometric_altitude_m: alt,
+                        barometric_altitude_m: None,
+                        ground_speed_m_per_s: (gs.is_finite()).then_some(gs),
+                        track_deg: (track_deg.is_finite()).then_some(track_deg),
+                        vertical_rate_m_per_s: (vs.is_finite()).then_some(vs),
+                        latency_s: None,
+                        flags: 0,
+                    },
+                )
+                .collect(),
+            ..track_with_reports(vec![])
+        };
+        let interp = TrackInterpolator::new(&track).expect("track");
+        let velocity = interp
+            .velocity_at(BASE_MS as f64 / 1_000.0 + 15.0)
+            .expect("velocity");
+        // The slope sees ~120 m/s; two reports are not enough to override.
+        assert!(
+            (velocity.east_m - 120.0).abs() < 15.0,
+            "slope east velocity {}",
+            velocity.east_m
+        );
     }
 
     #[test]

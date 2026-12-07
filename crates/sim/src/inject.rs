@@ -34,6 +34,16 @@ pub struct TrackPoint {
     pub position: LatLon,
     /// Reported altitude in metres, after the datum offset and quantization.
     pub altitude_m: f64,
+    /// Reported ground speed in metres per second, when the source carries
+    /// velocity fields (Mode-S / OpenSky do; older feeds may not).
+    #[serde(default)]
+    pub ground_speed_m_per_s: Option<f64>,
+    /// Reported track angle in degrees clockwise from north.
+    #[serde(default)]
+    pub track_deg: Option<f64>,
+    /// Reported vertical rate in metres per second, positive climbing.
+    #[serde(default)]
+    pub vertical_rate_m_per_s: Option<f64>,
 }
 
 /// The synthetic feed of one scenario.
@@ -120,6 +130,16 @@ impl ErrorProfile {
         Ok(())
     }
 }
+
+/// PROVISIONAL(FR-SIM-02): reported ground-speed noise, m/s. Mode-S
+/// velocity reports are far cleaner than position fixes but not exact.
+const REPORT_GROUND_SPEED_SIGMA_MPS: f64 = 2.0;
+
+/// PROVISIONAL(FR-SIM-02): reported track-angle noise, degrees.
+const REPORT_TRACK_SIGMA_DEG: f64 = 0.5;
+
+/// PROVISIONAL(FR-SIM-02): reported vertical-rate noise, m/s.
+const REPORT_VERTICAL_RATE_SIGMA_MPS: f64 = 0.5;
 
 /// One injected error source, named for a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -242,11 +262,22 @@ pub fn degraded_feed(scenario: &Scenario, profile: &ErrorProfile) -> Result<Feed
                 profile.altitude_quantization_m,
             );
             let jitter = profile.time_jitter_s * source.standard_normal();
+            // Reported velocity is the aircraft's own solution: much
+            // cleaner than position differencing, degraded here by a small
+            // stated noise rather than the position error sources.
+            let ground_speed_m_per_s =
+                pass.velocity_m_per_s + REPORT_GROUND_SPEED_SIGMA_MPS * source.standard_normal();
+            let track_deg = (pass.heading_deg + REPORT_TRACK_SIGMA_DEG * source.standard_normal())
+                .rem_euclid(360.0);
+            let vertical_rate_m_per_s = REPORT_VERTICAL_RATE_SIGMA_MPS * source.standard_normal();
             points.push(TrackPoint {
                 callsign: pass.callsign.clone(),
                 t_s: true_time_s + profile.latency_s + jitter,
                 position: rounded,
                 altitude_m,
+                ground_speed_m_per_s: Some(ground_speed_m_per_s.max(0.0)),
+                track_deg: Some(track_deg),
+                vertical_rate_m_per_s: Some(vertical_rate_m_per_s),
             });
             sample_index += 1;
         }

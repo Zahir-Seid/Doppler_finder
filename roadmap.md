@@ -482,10 +482,26 @@ never on `search` or `pipeline`.
   3.1 s apart straddling a 4 s boundary), and per-event hypothesis clouds
   could anchor a cluster window below the consistent pair. Regression
   proof: `fr_sl_01_two_pass_fast_localizes_on_the_default_grid` in
-  `cli_smoke`. Remaining work: reported-velocity preference in the track
-  interpolator (both reference repos prefer reported gs/track/vs over
-  position finite differences; OpenSky supplies them, the sim feed does
-  not yet).
+  `cli_smoke`. Reported-velocity preference has also landed:
+  `TrackInterpolator::velocity_at` now prefers the median reported
+  `gs`/`track` horizontal velocity when at least three reports fall inside
+  the slope window and their median agrees with the position-derived slope
+  within 15 m/s — the aircraft's own velocity solution carries none of the
+  report-time jitter, and a disagreeing report is treated as corrupt, the
+  same prefer-when-consistent rule both reference implementations use. The
+  vertical component stays position-derived because reported vertical rate
+  mixes barometric and geometric datums, and Hermite knot tangents keep
+  centred finite differences for the same reason. The sim feed now emits
+  `ground_speed_m_per_s`/`track_deg`/`vertical_rate_m_per_s` per point
+  (truth plus small stated noise; `#[serde(default)]` keeps older feeds
+  readable) and `feed_to_tracks` forwards them. Known consequence: on
+  `two-pass-localize` at `--feed-jitter-s 0.5` the cleaner velocity lets a
+  wrong-but-self-consistent cluster on the near-parallel-track corridor
+  win the posterior, so the verdict is honestly `Ambiguous` instead of a
+  lucky `Locatable`; at the tested 0.2 s jitter the fixture still
+  localizes at ~170 m. Remaining work: full predicted-curve matching (the
+  reference's actual discriminant) if degenerate corridors need resolving
+  beyond an honest ambiguous.
 
 **Exit:** a simulated pass is detected and fitted; recovered parameters agree
 with truth; covariance is sane against the CRLB; low-SNR events are down-weighted

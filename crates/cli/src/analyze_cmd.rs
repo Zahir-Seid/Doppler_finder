@@ -417,9 +417,9 @@ fn feed_to_tracks(feed: sim::Feed, start_unix: f64) -> Vec<adsb::FlightTrack> {
                 lon_deg: point.position.lon_deg.0,
                 geometric_altitude_m: point.altitude_m,
                 barometric_altitude_m: None,
-                ground_speed_m_per_s: None,
-                track_deg: None,
-                vertical_rate_m_per_s: None,
+                ground_speed_m_per_s: point.ground_speed_m_per_s,
+                track_deg: point.track_deg,
+                vertical_rate_m_per_s: point.vertical_rate_m_per_s,
                 latency_s: None,
                 flags: 0,
             })
